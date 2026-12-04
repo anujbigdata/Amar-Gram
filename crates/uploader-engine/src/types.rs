@@ -1,0 +1,786 @@
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use uploader_media::MediaKind;
+
+/// How an item should be sent to Telegram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UploadMode {
+    /// Always send as an uncompressed document (the default).
+    #[default]
+    Document,
+    /// Send images as photos and videos as streamable video, everything else as document.
+    Auto,
+}
+
+impl UploadMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Document => "Document",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+/// How image files are sent when Delivery Mode is `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ImageFormat {
+    #[default]
+    Photo,
+    Document,
+}
+
+impl ImageFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Photo => "Photo (Compressed)",
+            Self::Document => "Document (Original)",
+        }
+    }
+}
+
+/// How video files are sent when Delivery Mode is `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VideoFormat {
+    #[default]
+    Video,
+    RoundNote,
+    Document,
+}
+
+impl VideoFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Streamable Video",
+            Self::RoundNote => "Video Note (Round)",
+            Self::Document => "Document (Original)",
+        }
+    }
+}
+
+/// How audio files are sent when Delivery Mode is `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AudioFormat {
+    #[default]
+    Audio,
+    VoiceNote,
+    Document,
+}
+
+impl AudioFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Audio => "Music / Audio",
+            Self::VoiceNote => "Voice Note",
+            Self::Document => "Document (Original)",
+        }
+    }
+}
+
+/// Caption formatting understood by Telegram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ParseMode {
+    #[default]
+    Plain,
+    Html,
+    Markdown,
+}
+
+impl ParseMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Plain",
+            Self::Html => "HTML",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
+/// Stage of the login state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthState {
+    Connecting,
+    NeedsCredentials,
+    LoggedOut,
+    AwaitingCode,
+    AwaitingPassword { hint: Option<String> },
+    Authenticated,
+}
+
+impl AuthState {
+    pub fn is_authenticated(&self) -> bool {
+        matches!(self, Self::Authenticated)
+    }
+}
+
+/// The signed-in account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountInfo {
+    pub id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+}
+
+/// Conversation family shown in the destination list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatKind {
+    Saved,
+    User,
+    Group,
+    Channel,
+    Community,
+}
+
+impl ChatKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Saved => "Saved",
+            Self::User => "User",
+            Self::Group => "Group",
+            Self::Channel => "Channel",
+            Self::Community => "Group",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Saved => "SAVED",
+            Self::User => "USER",
+            Self::Group => "GROUP",
+            Self::Channel => "CHANNEL",
+            Self::Community => "GROUP",
+        }
+    }
+}
+
+/// One destination in the sidebar.
+#[derive(Debug, Clone)]
+pub struct ChatSummary {
+    /// Namespace-tagged peer key. It is not a bare Telegram ID and must not
+    /// be sent to Telegram directly; select the matching peer from the
+    /// engine's peer-ref map instead.
+    pub id: i64,
+    pub title: String,
+    pub username: Option<String>,
+    pub kind: ChatKind,
+    pub forum: bool,
+    pub created_by_me: bool,
+    pub archived: bool,
+}
+
+impl ChatSummary {
+    pub fn subtitle(&self) -> String {
+        match self.username.as_deref() {
+            Some(username) => format!("@{username} · {}", self.kind.label()),
+            None => self.kind.label().to_string(),
+        }
+    }
+}
+
+/// A Telegram chat folder (dialog filter) configured on the user's account.
+#[derive(Debug, Clone)]
+pub struct ChatFolder {
+    pub id: i32,
+    pub title: String,
+    pub chat_ids: Vec<i64>,
+}
+
+/// A forum topic destination inside a supergroup.
+#[derive(Debug, Clone)]
+pub struct TopicSummary {
+    pub id: i32,
+    pub title: String,
+    pub closed: bool,
+}
+
+/// Filter category for browsing files inside a Telegram chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatFileFilter {
+    #[default]
+    All,
+    Documents,
+    Media,
+    Audio,
+}
+
+impl ChatFileFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Documents => "Documents",
+            Self::Media => "Media",
+            Self::Audio => "Audio",
+        }
+    }
+}
+
+/// One downloadable file/media item discovered in a Telegram chat.
+#[derive(Debug, Clone)]
+pub struct RemoteFileSummary {
+    pub message_id: i32,
+    pub chat_id: i64,
+    /// Title of the chat the file was found in. Filled for global search hits,
+    /// empty when the summary is already scoped to a single chat.
+    pub chat_title: String,
+    pub file_name: String,
+    pub size: u64,
+    pub mime: String,
+    pub kind: MediaKind,
+    pub caption: String,
+    pub date_unix: i32,
+}
+
+/// Lifecycle of a queued or active download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl DownloadStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Downloading => "Downloading",
+            Self::Paused => "Paused",
+            Self::Completed => "Saved",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Downloading)
+    }
+
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+/// One download task managed by the engine.
+#[derive(Debug, Clone)]
+pub struct DownloadItem {
+    pub id: u64,
+    pub chat_id: i64,
+    pub message_id: i32,
+    pub file_name: String,
+    pub dest_path: PathBuf,
+    pub size: u64,
+    pub kind: MediaKind,
+    pub status: DownloadStatus,
+    pub downloaded: u64,
+    pub speed_bps: f64,
+    pub error: Option<String>,
+}
+
+impl DownloadItem {
+    pub fn progress(&self) -> f32 {
+        if self.size == 0 {
+            return if self.status == DownloadStatus::Completed {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        (self.downloaded as f64 / self.size as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        self.size.saturating_sub(self.downloaded)
+    }
+
+    pub fn eta_seconds(&self) -> Option<f64> {
+        if self.speed_bps > 1.0 && self.remaining_bytes() > 0 {
+            Some(self.remaining_bytes() as f64 / self.speed_bps)
+        } else {
+            None
+        }
+    }
+}
+
+/// Lifecycle of a queued upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemStatus {
+    Pending,
+    Uploading,
+    Sending,
+    Paused,
+    /// Paused automatically because the internet connection dropped.
+    Waiting,
+    RateLimited,
+    Completed,
+    Failed,
+}
+
+impl ItemStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Queued",
+            Self::Uploading => "Uploading",
+            Self::Sending => "Sending",
+            Self::Paused => "Paused",
+            Self::Waiting => "Waiting",
+            Self::RateLimited => "Flood wait",
+            Self::Completed => "Sent",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Uploading | Self::Sending)
+    }
+
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+/// A single file waiting to be uploaded.
+#[derive(Debug, Clone)]
+pub struct UploadItem {
+    pub id: u64,
+    pub path: PathBuf,
+    pub file_name: String,
+    pub size: u64,
+    pub mime: String,
+    pub kind: MediaKind,
+    pub mode: UploadMode,
+    pub caption: String,
+    pub status: ItemStatus,
+    pub uploaded: u64,
+    pub speed_bps: f64,
+    pub error: Option<String>,
+    pub retry_at: Option<u64>,
+    pub message_id: Option<i32>,
+}
+
+impl UploadItem {
+    pub fn progress(&self) -> f32 {
+        if self.size == 0 {
+            return 0.0;
+        }
+        (self.uploaded as f64 / self.size as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        self.size.saturating_sub(self.uploaded)
+    }
+
+    pub fn eta_seconds(&self) -> Option<f64> {
+        if self.speed_bps > 1.0 && self.remaining_bytes() > 0 {
+            Some(self.remaining_bytes() as f64 / self.speed_bps)
+        } else {
+            None
+        }
+    }
+}
+
+/// Upload-wide options edited in the right-hand inspector.
+#[derive(Debug, Clone)]
+pub struct UploadSettings {
+    pub concurrency: usize,
+    pub mode: UploadMode,
+    pub image_format: ImageFormat,
+    pub video_format: VideoFormat,
+    pub audio_format: AudioFormat,
+    pub caption: String,
+    pub parse_mode: ParseMode,
+    pub silent: bool,
+}
+
+impl Default for UploadSettings {
+    fn default() -> Self {
+        Self {
+            concurrency: 1,
+            mode: UploadMode::Document,
+            image_format: ImageFormat::Photo,
+            video_format: VideoFormat::Video,
+            audio_format: AudioFormat::Audio,
+            caption: String::new(),
+            parse_mode: ParseMode::Plain,
+            silent: false,
+        }
+    }
+}
+
+/// Immutable-ish view of the engine, read by the UI every frame.
+#[derive(Debug, Clone)]
+pub struct EngineSnapshot {
+    pub auth: AuthState,
+    pub connection: String,
+    pub account: Option<AccountInfo>,
+    pub api_id: i32,
+    pub api_hash_set: bool,
+    pub chats: Vec<ChatSummary>,
+    pub folders: Vec<ChatFolder>,
+    pub chats_loading: bool,
+    pub chats_error: Option<String>,
+    /// Namespace-tagged peer key of the selected destination.
+    pub selected_chat: Option<i64>,
+    pub topics: Vec<TopicSummary>,
+    pub topics_loading: bool,
+    pub selected_topic: Option<i32>,
+    pub chat_files: Vec<RemoteFileSummary>,
+    pub chat_files_chat: Option<i64>,
+    pub chat_files_topic: Option<i32>,
+    pub chat_files_filter: ChatFileFilter,
+    pub chat_files_query: String,
+    pub chat_files_loading: bool,
+    pub chat_files_has_more: bool,
+    pub chat_files_error: Option<String>,
+    /// Files matching the sidebar search across every chat, group and channel.
+    pub global_files: Vec<RemoteFileSummary>,
+    pub global_files_query: String,
+    pub global_files_loading: bool,
+    pub global_files_error: Option<String>,
+    pub downloads: Vec<DownloadItem>,
+    pub download_dir: PathBuf,
+    pub queue: Vec<UploadItem>,
+    pub settings: UploadSettings,
+    pub queue_running: bool,
+    /// Whether the last connectivity probe reached the network.
+    pub network_online: bool,
+    /// Set when uploads were paused automatically after a connection loss.
+    pub auto_paused: bool,
+    pub auto_pause_reason: Option<String>,
+    /// True while a group or channel is being created on Telegram.
+    pub creating_chat: bool,
+    pub create_chat_done: bool,
+    /// Incremented for every create request so the UI can ignore stale results.
+    pub create_chat_request: u64,
+    pub create_chat_error: Option<String>,
+    /// Identifier of the most recently created destination, when known.
+    pub created_chat_id: Option<i64>,
+    pub aggregate_speed: f64,
+    pub uploaded_bytes: u64,
+    pub total_bytes: u64,
+    pub notice: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for EngineSnapshot {
+    fn default() -> Self {
+        Self {
+            auth: AuthState::Connecting,
+            connection: "Starting".into(),
+            account: None,
+            api_id: 0,
+            api_hash_set: false,
+            chats: Vec::new(),
+            folders: Vec::new(),
+            chats_loading: false,
+            chats_error: None,
+            selected_chat: None,
+            topics: Vec::new(),
+            topics_loading: false,
+            selected_topic: None,
+            chat_files: Vec::new(),
+            chat_files_chat: None,
+            chat_files_topic: None,
+            chat_files_filter: ChatFileFilter::All,
+            chat_files_query: String::new(),
+            chat_files_loading: false,
+            chat_files_has_more: false,
+            chat_files_error: None,
+            global_files: Vec::new(),
+            global_files_query: String::new(),
+            global_files_loading: false,
+            global_files_error: None,
+            downloads: Vec::new(),
+            download_dir: default_download_dir(),
+            queue: Vec::new(),
+            settings: UploadSettings::default(),
+            queue_running: false,
+            network_online: true,
+            auto_paused: false,
+            auto_pause_reason: None,
+            creating_chat: false,
+            create_chat_done: false,
+            create_chat_request: 0,
+            create_chat_error: None,
+            created_chat_id: None,
+            aggregate_speed: 0.0,
+            uploaded_bytes: 0,
+            total_bytes: 0,
+            notice: None,
+            last_error: None,
+        }
+    }
+}
+
+pub fn default_download_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|dirs| dirs.download_dir().map(|p| p.join("Amar Gram")))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("Downloads").join("Amar Gram"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("AmarGramDownloads"))
+}
+
+impl EngineSnapshot {
+    pub fn selected_chat(&self) -> Option<&ChatSummary> {
+        let id = self.selected_chat?;
+        self.chats.iter().find(|chat| chat.id == id)
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| !item.status.is_finished())
+            .count()
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| item.status == ItemStatus::Completed)
+            .count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| item.status == ItemStatus::Failed)
+            .count()
+    }
+
+    pub fn paused_count(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| matches!(item.status, ItemStatus::Paused | ItemStatus::Waiting))
+            .count()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| item.status.is_active())
+            .count()
+    }
+
+    pub fn overall_progress(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.uploaded_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    pub fn active_download_count(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|item| item.status.is_active() || item.status == DownloadStatus::Queued)
+            .count()
+    }
+
+    pub fn completed_download_count(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|item| item.status == DownloadStatus::Completed)
+            .count()
+    }
+
+    pub fn download_speed(&self) -> f64 {
+        self.downloads
+            .iter()
+            .filter(|item| item.status.is_active())
+            .map(|item| item.speed_bps)
+            .sum()
+    }
+
+    pub fn overall_download_progress(&self) -> f32 {
+        let total: u64 = self.downloads.iter().map(|d| d.size).sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let done: u64 = self
+            .downloads
+            .iter()
+            .map(|d| d.downloaded.min(d.size))
+            .sum();
+        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// The destination type requested from the create-chat dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewChatKind {
+    Group,
+    Channel,
+}
+
+impl NewChatKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Group => "Group",
+            Self::Channel => "Channel",
+        }
+    }
+}
+
+/// Commands accepted by the headless engine.
+#[derive(Debug, Clone)]
+pub enum EngineCommand {
+    ConfigureApi {
+        api_id: i32,
+        api_hash: String,
+    },
+    RequestLoginCode {
+        phone: String,
+    },
+    SubmitLoginCode {
+        code: String,
+    },
+    SubmitTwoFactorPassword {
+        password: String,
+    },
+    Logout,
+    RefreshDialogs,
+    CreateChat {
+        kind: NewChatKind,
+        title: String,
+        about: String,
+    },
+    SelectTarget {
+        /// Namespace-tagged peer key from ChatSummary.id.
+        chat_id: i64,
+    },
+    SelectTopic {
+        topic_id: Option<i32>,
+    },
+    LoadChatFiles {
+        chat_id: i64,
+        topic_id: Option<i32>,
+        filter: ChatFileFilter,
+        query: String,
+        reset: bool,
+    },
+    /// Searches files in every chat, group and channel the account can see.
+    SearchAllFiles {
+        query: String,
+        filter: ChatFileFilter,
+    },
+    DownloadFile {
+        chat_id: i64,
+        message_id: i32,
+    },
+    DownloadAllVisibleFiles,
+    PauseDownload {
+        download_id: u64,
+    },
+    ResumeDownload {
+        download_id: u64,
+    },
+    RemoveDownload {
+        download_id: u64,
+    },
+    ClearCompletedDownloads,
+    SetDownloadDir {
+        path: PathBuf,
+    },
+    EnqueuePaths {
+        paths: Vec<PathBuf>,
+        mode: UploadMode,
+    },
+    SetCaption {
+        item_id: Option<u64>,
+        caption: String,
+    },
+    SetParseMode {
+        parse_mode: ParseMode,
+    },
+    SetMode {
+        item_id: Option<u64>,
+        mode: UploadMode,
+    },
+    SetImageFormat {
+        format: ImageFormat,
+    },
+    SetVideoFormat {
+        format: VideoFormat,
+    },
+    SetAudioFormat {
+        format: AudioFormat,
+    },
+    SetSilent {
+        silent: bool,
+    },
+    SetConcurrency {
+        max_concurrent: usize,
+    },
+    StartQueue,
+    PauseAll,
+    PauseItem {
+        item_id: u64,
+    },
+    ResumeItem {
+        item_id: u64,
+    },
+    RetryItem {
+        item_id: u64,
+    },
+    RemoveItem {
+        item_id: u64,
+    },
+    ClearCompleted,
+    ClearQueue,
+    MoveItem {
+        item_id: u64,
+        delta: i32,
+    },
+    DismissError,
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+pub fn format_speed(bytes_per_second: f64) -> String {
+    if bytes_per_second <= 1.0 {
+        return "—".into();
+    }
+    format!("{}/s", format_bytes(bytes_per_second as u64))
+}
+
+pub fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "—".into();
+    }
+    let total = seconds.round() as u64;
+    if total >= 3600 {
+        format!(
+            "{:02}:{:02}:{:02}",
+            total / 3600,
+            (total % 3600) / 60,
+            total % 60
+        )
+    } else {
+        format!("{:02}:{:02}", total / 60, total % 60)
+    }
+}

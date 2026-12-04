@@ -1,0 +1,13 @@
+[package]
+name = "uploader-media"
+description = "Pure-Rust media probing and thumbnail generation for the Telegram uploader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+infer = "0.22"
+mime_guess = "2"
+thiserror.workspace = true

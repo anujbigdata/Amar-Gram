@@ -1,0 +1,103 @@
+//! Windows 11 desktop UI for Amar Gram: pure Rust, egui and wgpu.
+#![forbid(unsafe_code)]
+
+mod app;
+mod glass;
+mod icons;
+mod motion;
+mod reveal;
+mod theme;
+mod widgets;
+
+pub use app::UploaderApp;
+
+use std::sync::Arc;
+
+use eframe::egui;
+use uploader_engine::EngineHandle;
+
+/// Launch the native window and drive the application until the user closes it.
+///
+/// The engine handle must already be connected to a live Tokio runtime; the caller
+/// keeps that runtime alive for the duration of this call.
+pub fn run(handle: EngineHandle) -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 840.0])
+            .with_min_inner_size([1000.0, 680.0])
+            .with_title("Amar Gram")
+            .with_icon(Arc::new(app_icon())),
+        renderer: eframe::Renderer::Wgpu,
+        centered: true,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Amar Gram",
+        options,
+        Box::new(move |cc| Ok(Box::new(UploaderApp::new(cc, handle)))),
+    )
+}
+
+/// Generate the window icon at runtime so the binary has no image dependencies.
+pub fn app_icon() -> egui::IconData {
+    const SIZE: usize = 64;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let half = 31.0_f32;
+    let radius = 15.0_f32;
+    let plane = [
+        (17.0_f32, 33.5_f32),
+        (48.0_f32, 18.5_f32),
+        (29.5_f32, 47.0_f32),
+        (27.0_f32, 35.0_f32),
+    ];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let dx = (px - 32.0).abs() - (half - radius);
+            let dy = (py - 32.0).abs() - (half - radius);
+            let outside =
+                (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - radius;
+            let index = (y * SIZE + x) * 4;
+            if outside > 0.0 {
+                continue;
+            }
+            let t = py / SIZE as f32;
+            let r = (42.0 + (28.0 - 42.0) * t) as u8;
+            let g = (171.0 + (126.0 - 171.0) * t) as u8;
+            let b = (238.0 + (214.0 - 238.0) * t) as u8;
+            let inside_plane = point_in_triangle(px, py, plane[0], plane[1], plane[3])
+                || point_in_triangle(px, py, plane[1], plane[2], plane[3]);
+            if inside_plane {
+                rgba[index] = 255;
+                rgba[index + 1] = 255;
+                rgba[index + 2] = 255;
+                rgba[index + 3] = 255;
+            } else {
+                rgba[index] = r;
+                rgba[index + 1] = g;
+                rgba[index + 2] = b;
+                rgba[index + 3] = 255;
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
+    }
+}
+
+fn point_in_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    let d1 = sign(px, py, a, b);
+    let d2 = sign(px, py, b, c);
+    let d3 = sign(px, py, c, a);
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+fn sign(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    (px - b.0) * (a.1 - b.1) - (a.0 - b.0) * (py - b.1)
+}

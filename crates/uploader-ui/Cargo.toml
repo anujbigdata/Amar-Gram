@@ -1,0 +1,16 @@
+[package]
+name = "uploader-ui"
+description = "Windows 11 Fluent egui interface for the Telegram uploader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+liquid-rust.workspace = true
+uploader-engine.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd = "0.15"
+open = "5"
+tracing.workspace = true

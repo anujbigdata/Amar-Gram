@@ -1,0 +1,3028 @@
+//! The headless upload engine: authentication, destination discovery and the
+//! serial upload queue. It has no UI dependencies and is driven by typed commands.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use grammers_client::client::{LoginToken, PasswordToken};
+use grammers_client::media::{Document, Media, Photo};
+use grammers_client::peer::{Peer, User};
+use grammers_client::session::types::{PeerId, PeerRef};
+use grammers_client::tl;
+use grammers_client::{Client, SenderPool, SignInError};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+use uploader_media::MediaKind;
+
+use crate::Notifier;
+use crate::config::{ApiConfig, AppPaths, write_json_atomic};
+use crate::download::{DownloadController, sanitize_download_filename};
+use crate::natural;
+use crate::session::FileSession;
+use crate::types::{
+    AccountInfo, AuthState, ChatFileFilter, ChatFolder, ChatKind, ChatSummary, DownloadItem,
+    DownloadStatus, EngineCommand, EngineSnapshot, ItemStatus, NewChatKind, RemoteFileSummary,
+    TopicSummary, UploadItem, UploadMode,
+};
+use crate::upload::{QueueController, Target, progress_ticker};
+
+const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_CAPTION_CHARS: usize = 1024;
+const MAX_QUEUE_ITEMS: usize = 5000;
+const MAX_CHAT_FILES: usize = 500;
+const MAX_DOWNLOAD_ITEMS: usize = 1000;
+const MAX_DIALOGS: usize = 5000;
+const MAX_SCANNED_DIALOGS: usize = 20_000;
+const MAX_WALK_ENTRIES: usize = 50_000;
+
+/// Cheap cloneable surface handed to the UI thread.
+#[derive(Clone)]
+pub struct EngineHandle {
+    state: Arc<RwLock<EngineSnapshot>>,
+    notifier: Arc<Notifier>,
+    commands: mpsc::UnboundedSender<EngineCommand>,
+}
+
+impl EngineHandle {
+    pub fn snapshot(&self) -> EngineSnapshot {
+        self.state.read().clone()
+    }
+
+    /// Sends a command. Returns false once the engine task has stopped.
+    pub fn send(&self, command: EngineCommand) -> bool {
+        self.commands.send(command).is_ok()
+    }
+
+    /// Lets the engine ask egui to repaint when a background task changes state.
+    pub fn set_repaint_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.notifier.set(callback);
+    }
+}
+
+struct Engine {
+    state: Arc<RwLock<EngineSnapshot>>,
+    notifier: Arc<Notifier>,
+    paths: AppPaths,
+    config: ApiConfig,
+    client: Option<Client>,
+    client_slot: Arc<Mutex<Option<Client>>>,
+    target_slot: Arc<Mutex<Option<Target>>>,
+    session: Option<Arc<FileSession>>,
+    runner_task: Option<tokio::task::JoinHandle<()>>,
+    self_peer: Option<PeerRef>,
+    last_account_id: Option<i64>,
+    account_switched: bool,
+    peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
+    login_token: Option<LoginToken>,
+    password_token: Option<PasswordToken>,
+    next_id: u64,
+    next_download_id: u64,
+    chat_files_offset_id: i32,
+    chat_files_request_id: u64,
+    global_search_request_id: u64,
+    cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    progress: Arc<Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>>,
+    wake: Arc<Notify>,
+    remote_media: Arc<Mutex<HashMap<(i64, i32), Media>>>,
+    download_cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    download_progress: Arc<Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>>,
+    download_wake: Arc<Notify>,
+}
+
+impl Engine {
+    fn start(paths: AppPaths) -> EngineHandle {
+        let config = paths.load_config();
+        let (queue, next_id) = load_queue(&paths);
+        let total_bytes = queue.iter().map(|item| item.size).sum();
+
+        let mut snapshot = EngineSnapshot {
+            api_id: config.api_id,
+            api_hash_set: config.is_complete(),
+            queue,
+            total_bytes,
+            ..EngineSnapshot::default()
+        };
+        if !config.is_complete() {
+            snapshot.auth = AuthState::NeedsCredentials;
+            snapshot.connection = "Setup required".into();
+        }
+
+        let state = Arc::new(RwLock::new(snapshot));
+        let notifier = Arc::new(Notifier::default());
+        let client_slot = Arc::new(Mutex::new(None));
+        let target_slot = Arc::new(Mutex::new(None));
+        let peer_refs = Arc::new(Mutex::new(HashMap::new()));
+        let cancel_tokens = Arc::new(Mutex::new(HashMap::new()));
+        let progress = Arc::new(Mutex::new(HashMap::new()));
+        let wake = Arc::new(Notify::new());
+        let remote_media = Arc::new(Mutex::new(HashMap::new()));
+        let download_cancel_tokens = Arc::new(Mutex::new(HashMap::new()));
+        let download_progress = Arc::new(Mutex::new(HashMap::new()));
+        let download_wake = Arc::new(Notify::new());
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+
+        tokio::spawn(progress_ticker(
+            Arc::clone(&state),
+            Arc::clone(&progress),
+            Arc::clone(&notifier),
+        ));
+
+        tokio::spawn(network_monitor(
+            Arc::clone(&state),
+            Arc::clone(&notifier),
+            Arc::clone(&wake),
+            Arc::clone(&cancel_tokens),
+            Arc::clone(&target_slot),
+        ));
+
+        tokio::spawn(
+            QueueController {
+                state: Arc::clone(&state),
+                notifier: Arc::clone(&notifier),
+                client: Arc::clone(&client_slot),
+                target: Arc::clone(&target_slot),
+                cancel_tokens: Arc::clone(&cancel_tokens),
+                progress: Arc::clone(&progress),
+                wake: Arc::clone(&wake),
+            }
+            .run(),
+        );
+
+        tokio::spawn(
+            DownloadController {
+                state: Arc::clone(&state),
+                notifier: Arc::clone(&notifier),
+                client: Arc::clone(&client_slot),
+                peer_refs: Arc::clone(&peer_refs),
+                media_cache: Arc::clone(&remote_media),
+                cancel_tokens: Arc::clone(&download_cancel_tokens),
+                progress: Arc::clone(&download_progress),
+                wake: Arc::clone(&download_wake),
+            }
+            .run(),
+        );
+
+        let engine = Engine {
+            state: Arc::clone(&state),
+            notifier: Arc::clone(&notifier),
+            paths,
+            config,
+            client: None,
+            client_slot,
+            target_slot,
+            session: None,
+            runner_task: None,
+            self_peer: None,
+            last_account_id: None,
+            account_switched: false,
+            peer_refs,
+            login_token: None,
+            password_token: None,
+            next_id,
+            next_download_id: 1,
+            chat_files_offset_id: 0,
+            chat_files_request_id: 0,
+            global_search_request_id: 0,
+            cancel_tokens,
+            progress,
+            wake,
+            remote_media,
+            download_cancel_tokens,
+            download_progress,
+            download_wake,
+        };
+
+        tokio::spawn(async move { engine.run(command_rx).await });
+
+        EngineHandle {
+            state,
+            notifier,
+            commands: command_tx,
+        }
+    }
+
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<EngineCommand>) {
+        self.bootstrap().await;
+        while let Some(command) = commands.recv().await {
+            self.handle(command).await;
+        }
+        if let Some(session) = &self.session {
+            let _ = session.force_save();
+        }
+    }
+
+    async fn bootstrap(&mut self) {
+        if !self.config.is_complete() {
+            self.state.write().auth = AuthState::NeedsCredentials;
+            self.notify();
+            return;
+        }
+
+        {
+            let mut state = self.state.write();
+            state.connection = "Connecting".into();
+            state.auth = AuthState::Connecting;
+        }
+        self.notify();
+
+        if let Err(error) = self.connect().await {
+            let mut state = self.state.write();
+            state.connection = "Offline".into();
+            state.auth = AuthState::LoggedOut;
+            state.last_error = Some(error);
+            drop(state);
+            self.notify();
+            return;
+        }
+
+        self.check_authorization().await;
+    }
+
+    async fn connect(&mut self) -> Result<(), String> {
+        self.disconnect();
+        let session =
+            Arc::new(FileSession::open(&self.paths.session).map_err(|error| error.to_string())?);
+        let pool = SenderPool::new(Arc::clone(&session), self.config.api_id);
+        let SenderPool {
+            runner,
+            handle,
+            updates,
+        } = pool;
+        drop(updates);
+        let client = Client::new(handle);
+        let task = tokio::spawn(async move { runner.run().await });
+
+        self.session = Some(session);
+        self.client = Some(client.clone());
+        self.client_slot.lock().replace(client);
+        self.runner_task = Some(task);
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        // Retire the old file session before opening or deleting session.json.
+        // A late update from its runner must not overwrite the replacement file.
+        if let Some(session) = self.session.take() {
+            let _ = session.disable();
+        }
+        self.client = None;
+        self.client_slot.lock().take();
+        if let Some(task) = self.runner_task.take() {
+            task.abort();
+        }
+    }
+
+    async fn check_authorization(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match client.is_authorized().await {
+            Ok(true) => match client.get_me().await {
+                Ok(user) => {
+                    self.adopt_user(&user).await;
+                    self.signed_in();
+                }
+                Err(error) => {
+                    self.fail(format!("Could not load your account: {error}"), true);
+                }
+            },
+            Ok(false) => {
+                {
+                    let mut state = self.state.write();
+                    state.auth = AuthState::LoggedOut;
+                    state.connection = "Online".into();
+                    state.account = None;
+                    state.chats.clear();
+                    state.chats_loading = false;
+                    state.selected_chat = None;
+                    state.selected_topic = None;
+                    state.topics.clear();
+                    state.created_chat_id = None;
+                }
+                self.target_slot.lock().take();
+                self.peer_refs.lock().clear();
+                self.notify();
+            }
+            Err(error) => {
+                self.fail(format!("Telegram is unreachable: {error}"), true);
+            }
+        }
+    }
+
+    async fn adopt_user(&mut self, user: &User) {
+        let account = account_from_user(user);
+        let account_changed = self
+            .last_account_id
+            .is_some_and(|previous| previous != account.id);
+        self.last_account_id = Some(account.id);
+        self.account_switched = account_changed;
+
+        let self_peer = user.to_ref().await.ok().flatten();
+        self.self_peer = self_peer;
+
+        // Authentication may have changed hands (remote sign-out followed by a
+        // different login). Never keep a destination, cached peer or queued
+        // files from the previous account.
+        self.target_slot.lock().take();
+        self.peer_refs.lock().clear();
+        {
+            let mut state = self.state.write();
+            state.account = Some(account);
+            state.chats.clear();
+            state.folders.clear();
+            state.chats_loading = false;
+            state.chats_error = None;
+            state.selected_chat = None;
+            state.selected_topic = None;
+            state.topics.clear();
+            state.chat_files.clear();
+            state.chat_files_chat = None;
+            state.chat_files_topic = None;
+            state.chat_files_loading = false;
+            state.chat_files_has_more = false;
+            state.chat_files_error = None;
+            state.created_chat_id = None;
+            state.creating_chat = false;
+            state.create_chat_done = false;
+            state.create_chat_error = None;
+            if account_changed {
+                state.queue.clear();
+                state.downloads.clear();
+                state.total_bytes = 0;
+                state.uploaded_bytes = 0;
+                state.aggregate_speed = 0.0;
+                state.queue_running = false;
+                state.auto_paused = false;
+                state.auto_pause_reason = None;
+            }
+        }
+        self.remote_media.lock().clear();
+        if account_changed {
+            let mut tokens = self.cancel_tokens.lock();
+            for token in tokens.values() {
+                token.cancel();
+            }
+            tokens.clear();
+            self.progress.lock().clear();
+            let mut dl_tokens = self.download_cancel_tokens.lock();
+            for token in dl_tokens.values() {
+                token.cancel();
+            }
+            dl_tokens.clear();
+            self.download_progress.lock().clear();
+            self.persist();
+        }
+    }
+
+    fn signed_in(&mut self) {
+        let account_switched = self.account_switched;
+        self.account_switched = false;
+        {
+            let mut state = self.state.write();
+            state.auth = AuthState::Authenticated;
+            state.connection = "Online".into();
+            state.last_error = None;
+            state.chats_error = None;
+            state.notice = Some(if account_switched {
+                "Signed in to a different account. The previous queue and destination were cleared."
+                    .into()
+            } else {
+                "Signed in to Telegram".into()
+            });
+        }
+        self.notify();
+        self.spawn_dialog_refresh();
+        if let Some(session) = &self.session {
+            let _ = session.force_save();
+        }
+    }
+
+    fn spawn_dialog_refresh(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let account_id = {
+            let state = self.state.read();
+            if !state.auth.is_authenticated() {
+                return;
+            }
+            let Some(account) = &state.account else {
+                return;
+            };
+            account.id
+        };
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        let peer_refs = Arc::clone(&self.peer_refs);
+        let target_slot = Arc::clone(&self.target_slot);
+        let self_peer = self.self_peer;
+        tokio::spawn(async move {
+            {
+                let mut state = state.write();
+                if !state.auth.is_authenticated()
+                    || state.account.as_ref().map(|account| account.id) != Some(account_id)
+                {
+                    return;
+                }
+                state.chats_loading = true;
+            }
+            notifier.notify();
+            match gather_dialogs(&client, self_peer).await {
+                Ok((chats, folders)) => {
+                    install_dialogs(
+                        &state,
+                        &peer_refs,
+                        &target_slot,
+                        chats,
+                        folders,
+                        Some(account_id),
+                    );
+                }
+                Err(error) => {
+                    let mut state = state.write();
+                    if state.auth.is_authenticated()
+                        && state.account.as_ref().map(|account| account.id) == Some(account_id)
+                    {
+                        state.chats_loading = false;
+                        state.chats_error = Some(error);
+                    }
+                }
+            }
+            notifier.notify();
+        });
+    }
+
+    /// Creates a supergroup or broadcast channel owned by the signed-in account,
+    /// refreshes the destination list and selects the new chat.
+    async fn create_chat(&mut self, kind: NewChatKind, title: String, about: String) {
+        {
+            let mut state = self.state.write();
+            state.create_chat_request = state.create_chat_request.wrapping_add(1);
+            state.create_chat_done = false;
+            state.create_chat_error = None;
+        }
+        let title = title.trim().to_string();
+        let about = about.trim().to_string();
+        if title.is_empty() {
+            self.set_create_error("Enter a name for the new destination");
+            return;
+        }
+        if title.chars().count() > 128 {
+            self.set_create_error("Names can be at most 128 characters");
+            return;
+        }
+        if about.chars().count() > 255 {
+            self.set_create_error("Descriptions can be at most 255 characters");
+            return;
+        }
+        if !self.state.read().auth.is_authenticated() {
+            self.set_create_error("Sign in before creating a destination");
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.set_create_error("Connect to Telegram first");
+            return;
+        };
+        let account_id = self.state.read().account.as_ref().map(|account| account.id);
+        let existing_ids: HashSet<i64> =
+            self.state.read().chats.iter().map(|chat| chat.id).collect();
+
+        {
+            let mut state = self.state.write();
+            state.creating_chat = true;
+            state.create_chat_done = false;
+            state.create_chat_error = None;
+            state.created_chat_id = None;
+            state.chats_loading = true;
+            state.last_error = None;
+            state.notice = None;
+        }
+        self.notify();
+
+        let request = tl::functions::channels::CreateChannel {
+            broadcast: kind == NewChatKind::Channel,
+            megagroup: kind == NewChatKind::Group,
+            for_import: false,
+            forum: false,
+            title: title.clone(),
+            about: about.clone(),
+            geo_point: None,
+            address: None,
+            ttl_period: None,
+        };
+        let updates = match client.invoke(&request).await {
+            Ok(updates) => updates,
+            Err(error) => {
+                let mut state = self.state.write();
+                state.creating_chat = false;
+                state.create_chat_done = false;
+                state.chats_loading = false;
+                state.create_chat_error = Some(format!("Telegram could not create it: {error}"));
+                drop(state);
+                self.notify();
+                return;
+            }
+        };
+        let created_id = created_channel_id(&updates).filter(|id| !existing_ids.contains(id));
+        let display_title = clean_display_text(&title);
+
+        // Telegram sometimes returns the new channel in the update before it shows
+        // up in the dialog list. Retry briefly so the sidebar can select it at once.
+        let mut last_result = None;
+        for attempt in 0..4 {
+            match gather_dialogs(&client, self.self_peer).await {
+                Ok((chats, folders)) => {
+                    let kind_matches = |chat: &ChatSummary| {
+                        matches!(
+                            (kind, chat.kind),
+                            (NewChatKind::Group, ChatKind::Group)
+                                | (NewChatKind::Channel, ChatKind::Channel)
+                        )
+                    };
+                    // Only select the channel ID that the create response
+                    // identified and that was not already present. Falling back
+                    // to a title match could silently route the upload to an
+                    // unrelated, pre-existing destination with the same name.
+                    let found = created_id.and_then(|id| {
+                        chats
+                            .iter()
+                            .find(|(chat, _)| {
+                                chat.id == id && kind_matches(chat) && chat.title == display_title
+                            })
+                            .map(|(chat, _)| chat.id)
+                    });
+                    if let Some(id) = found {
+                        let still_active = {
+                            let state = self.state.read();
+                            state.auth.is_authenticated()
+                                && state.account.as_ref().map(|account| account.id) == account_id
+                        };
+                        if !still_active {
+                            return;
+                        }
+                        install_dialogs(
+                            &self.state,
+                            &self.peer_refs,
+                            &self.target_slot,
+                            chats,
+                            folders,
+                            account_id,
+                        );
+                        {
+                            let mut state = self.state.write();
+                            state.creating_chat = false;
+                            state.create_chat_done = true;
+                            state.create_chat_error = None;
+                            state.created_chat_id = Some(id);
+                        }
+                        self.select_target(id).await;
+                        self.state.write().notice =
+                            Some(format!("{} created: {display_title}", kind.label()));
+                        self.notify();
+                        return;
+                    }
+                    last_result = Some((chats, folders));
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    }
+                }
+                Err(_) => {
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    }
+                }
+            }
+        }
+
+        // Creation succeeded even if the dialog list lagged behind. Report success
+        // and leave a manual refresh available rather than inviting a duplicate.
+        let still_active = {
+            let state = self.state.read();
+            state.auth.is_authenticated()
+                && state.account.as_ref().map(|account| account.id) == account_id
+        };
+        if !still_active {
+            return;
+        }
+        if let Some((chats, folders)) = last_result {
+            install_dialogs(
+                &self.state,
+                &self.peer_refs,
+                &self.target_slot,
+                chats,
+                folders,
+                account_id,
+            );
+        }
+        {
+            let mut state = self.state.write();
+            state.creating_chat = false;
+            state.create_chat_done = true;
+            state.chats_loading = false;
+            state.created_chat_id = created_id;
+            state.create_chat_error = None;
+            state.notice = Some(format!(
+                "{} created: {display_title}. Refresh destinations if it is not listed yet.",
+                kind.label()
+            ));
+        }
+        self.notify();
+    }
+
+    fn set_create_error(&mut self, message: impl Into<String>) {
+        {
+            let mut state = self.state.write();
+            state.creating_chat = false;
+            state.create_chat_done = false;
+            state.create_chat_error = Some(message.into());
+        }
+        self.notify();
+    }
+    async fn handle(&mut self, command: EngineCommand) {
+        self.state.write().notice = None;
+        match command {
+            EngineCommand::ConfigureApi { api_id, api_hash } => {
+                self.configure_api(api_id, api_hash).await;
+            }
+            EngineCommand::RequestLoginCode { phone } => self.request_code(phone).await,
+            EngineCommand::SubmitLoginCode { code } => self.submit_code(code).await,
+            EngineCommand::SubmitTwoFactorPassword { password } => {
+                self.submit_password(password).await;
+            }
+            EngineCommand::Logout => self.logout().await,
+            EngineCommand::RefreshDialogs => {
+                if self.client.is_some() {
+                    self.spawn_dialog_refresh();
+                } else {
+                    self.set_error("Connect to Telegram first");
+                }
+            }
+            EngineCommand::CreateChat { kind, title, about } => {
+                self.create_chat(kind, title, about).await;
+            }
+            EngineCommand::SelectTarget { chat_id } => self.select_target(chat_id).await,
+            EngineCommand::SelectTopic { topic_id } => self.select_topic(topic_id),
+            EngineCommand::LoadChatFiles {
+                chat_id,
+                topic_id,
+                filter,
+                query,
+                reset,
+            } => {
+                self.load_chat_files(chat_id, topic_id, filter, query, reset);
+            }
+            EngineCommand::SearchAllFiles { query, filter } => {
+                self.search_all_files(query, filter);
+            }
+            EngineCommand::DownloadFile {
+                chat_id,
+                message_id,
+            } => self.download_file(chat_id, message_id),
+            EngineCommand::DownloadAllVisibleFiles => self.download_all_visible(),
+            EngineCommand::PauseDownload { download_id } => self.pause_download(download_id),
+            EngineCommand::ResumeDownload { download_id } => self.resume_download(download_id),
+            EngineCommand::RemoveDownload { download_id } => self.remove_download(download_id),
+            EngineCommand::ClearCompletedDownloads => self.clear_completed_downloads(),
+            EngineCommand::SetDownloadDir { path } => self.set_download_dir(path),
+            EngineCommand::EnqueuePaths { paths, mode } => self.enqueue(paths, mode).await,
+            EngineCommand::SetCaption { item_id, caption } => {
+                self.set_caption(item_id, caption);
+            }
+            EngineCommand::SetParseMode { parse_mode } => {
+                self.state.write().settings.parse_mode = parse_mode;
+                self.notify();
+            }
+            EngineCommand::SetMode { item_id, mode } => self.set_mode(item_id, mode),
+            EngineCommand::SetImageFormat { format } => {
+                self.state.write().settings.image_format = format;
+                self.notify();
+            }
+            EngineCommand::SetVideoFormat { format } => {
+                self.state.write().settings.video_format = format;
+                self.notify();
+            }
+            EngineCommand::SetAudioFormat { format } => {
+                self.state.write().settings.audio_format = format;
+                self.notify();
+            }
+            EngineCommand::SetSilent { silent } => {
+                self.state.write().settings.silent = silent;
+                self.notify();
+            }
+            EngineCommand::SetConcurrency { max_concurrent } => {
+                self.state.write().settings.concurrency = max_concurrent.clamp(1, 4);
+                self.wake.notify_one();
+                self.notify();
+            }
+            EngineCommand::StartQueue => self.start_queue(),
+            EngineCommand::PauseAll => self.pause_all(),
+            EngineCommand::PauseItem { item_id } => self.pause_item(item_id),
+            EngineCommand::ResumeItem { item_id } => self.resume_item(item_id),
+            EngineCommand::RetryItem { item_id } => self.resume_item(item_id),
+            EngineCommand::RemoveItem { item_id } => self.remove_item(item_id),
+            EngineCommand::ClearCompleted => self.clear_completed(),
+            EngineCommand::ClearQueue => self.clear_queue(),
+            EngineCommand::MoveItem { item_id, delta } => self.move_item(item_id, delta),
+            EngineCommand::DismissError => {
+                let mut state = self.state.write();
+                state.last_error = None;
+                state.chats_error = None;
+                state.notice = None;
+                drop(state);
+                self.notify();
+            }
+        }
+    }
+
+    async fn configure_api(&mut self, api_id: i32, api_hash: String) {
+        let api_hash = api_hash.trim().to_string();
+        if api_id <= 0 || !(16..=128).contains(&api_hash.len()) {
+            self.set_error("Enter a valid API ID and API hash from my.telegram.org");
+            return;
+        }
+        // BUG-FIX: Validate API hash contains only hexadecimal characters.
+        // A malformed hash string could cause unexpected behavior downstream.
+        if !api_hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            self.set_error("API hash must contain only hexadecimal characters (0-9, a-f)");
+            return;
+        }
+        self.config = ApiConfig { api_id, api_hash };
+        if let Err(error) = self.paths.save_config(&self.config) {
+            self.set_error(format!("Could not save credentials: {error}"));
+            return;
+        }
+        self.pause_all();
+        self.disconnect();
+        self.login_token = None;
+        self.password_token = None;
+        {
+            let mut state = self.state.write();
+            state.api_id = api_id;
+            state.api_hash_set = true;
+            state.auth = AuthState::Connecting;
+            state.connection = "Connecting".into();
+            state.account = None;
+            state.chats.clear();
+            state.selected_chat = None;
+            state.topics.clear();
+            state.selected_topic = None;
+            state.last_error = None;
+        }
+        self.peer_refs.lock().clear();
+        self.target_slot.lock().take();
+        self.notify();
+
+        if let Err(error) = self.connect().await {
+            self.fail(error, true);
+            return;
+        }
+        self.check_authorization().await;
+    }
+
+    async fn request_code(&mut self, phone: String) {
+        let phone = phone.trim().to_string();
+        if !(6..=32).contains(&phone.len()) {
+            self.set_error("Enter your phone in international format, e.g. +15551234567");
+            return;
+        }
+        // BUG-FIX: Validate that the phone number contains only digits (and an
+        // optional leading '+') to prevent injection of control characters or
+        // unexpected data into the Telegram API request.
+        if !phone
+            .chars()
+            .enumerate()
+            .all(|(i, ch)| ch.is_ascii_digit() || (i == 0 && ch == '+'))
+        {
+            self.set_error("Phone number must contain only digits and an optional leading +");
+            return;
+        }
+        if self.client.is_none()
+            && let Err(error) = self.connect().await
+        {
+            self.fail(error, true);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.set_error("Not connected to Telegram");
+            return;
+        };
+
+        self.state.write().connection = "Requesting code".into();
+        self.notify();
+        match client
+            .request_login_code(&phone, &self.config.api_hash)
+            .await
+        {
+            Ok(token) => {
+                self.login_token = Some(token);
+                self.password_token = None;
+                let mut state = self.state.write();
+                state.auth = AuthState::AwaitingCode;
+                state.connection = "Online".into();
+                state.notice = Some("Login code sent. Check Telegram on any device.".into());
+                state.last_error = None;
+                drop(state);
+            }
+            Err(error) => {
+                self.fail(format!("Could not send the code: {error}"), false);
+            }
+        }
+        self.notify();
+    }
+
+    async fn submit_code(&mut self, code: String) {
+        let Some(client) = self.client.clone() else {
+            self.set_error("Not connected to Telegram");
+            return;
+        };
+        let Some(token) = self.login_token.as_ref() else {
+            self.set_error("Request a login code first");
+            return;
+        };
+        let code = code.trim().to_string();
+        if code.is_empty() || code.len() > 32 {
+            self.set_error("Enter the code Telegram sent you");
+            return;
+        }
+        // BUG-FIX: Validate that login codes contain only alphanumeric characters.
+        // Prevents injection of control chars or unicode exploits in the auth flow.
+        if !code
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        {
+            self.set_error("Login code may only contain letters, digits and hyphens");
+            return;
+        }
+
+        self.state.write().connection = "Verifying code".into();
+        self.notify();
+        let result = client.sign_in(token, &code).await;
+        match result {
+            Ok(user) => {
+                self.login_token = None;
+                self.password_token = None;
+                self.adopt_user(&user).await;
+                self.signed_in();
+            }
+            Err(SignInError::PasswordRequired(token)) => {
+                self.login_token = None;
+                let hint = token.hint().map(ToOwned::to_owned);
+                self.password_token = Some(token);
+                let mut state = self.state.write();
+                state.auth = AuthState::AwaitingPassword { hint };
+                state.connection = "Online".into();
+                state.notice = Some("Two-step verification is enabled for this account".into());
+                drop(state);
+                self.notify();
+            }
+            Err(SignInError::InvalidCode) => {
+                self.login_token = None;
+                self.fail(
+                    "That login code is invalid or expired. Request a fresh code.",
+                    false,
+                );
+            }
+            Err(SignInError::InvalidPassword(token)) => {
+                self.password_token = Some(token);
+                self.state.write().auth = AuthState::AwaitingPassword { hint: None };
+                self.set_error("Incorrect two-step password");
+            }
+            Err(error) => {
+                self.login_token = None;
+                self.fail(format!("Sign in failed: {error}"), false);
+            }
+        }
+    }
+
+    async fn submit_password(&mut self, password: String) {
+        let Some(client) = self.client.clone() else {
+            self.set_error("Not connected to Telegram");
+            return;
+        };
+        let Some(token) = self.password_token.take() else {
+            self.set_error("No two-step verification challenge is active");
+            return;
+        };
+        if password.is_empty() {
+            self.password_token = Some(token);
+            self.set_error("Enter your two-step verification password");
+            return;
+        }
+        if password.len() > 1024 {
+            self.password_token = Some(token);
+            self.set_error("That password is too long");
+            return;
+        }
+        self.state.write().connection = "Verifying password".into();
+        self.notify();
+
+        let result = client.check_password(token, &password).await;
+        match result {
+            Ok(user) => {
+                self.password_token = None;
+                self.login_token = None;
+                self.adopt_user(&user).await;
+                self.signed_in();
+            }
+            Err(SignInError::InvalidPassword(token)) => {
+                self.password_token = Some(token);
+                self.state.write().auth = AuthState::AwaitingPassword { hint: None };
+                self.set_error("Incorrect two-step password");
+            }
+            Err(error) => {
+                self.state.write().auth = AuthState::LoggedOut;
+                self.fail(
+                    format!("Two-step verification failed: {error}. Please sign in again."),
+                    false,
+                );
+            }
+        }
+    }
+
+    async fn logout(&mut self) {
+        self.pause_all();
+        // Freeze the file session before deleting it. A background update or a
+        // late force-save must not recreate session.json after sign-out.
+        if let Some(session) = &self.session {
+            let _ = session.disable();
+        }
+        let mut remote_error = None;
+        if let Some(client) = self.client.clone()
+            && let Err(error) = client.sign_out().await
+        {
+            remote_error = Some(format!(
+                "Telegram could not end the remote session: {error}"
+            ));
+        }
+        self.disconnect();
+        self.session = None;
+        // A failed earlier atomic write can leave both the temporary file and
+        // the quarantined corrupt copy behind. Both may contain auth keys, so
+        // signing out must remove every copy, not just session.json.
+        let mut cleanup_error = None;
+        for path in [
+            self.paths.session.clone(),
+            self.paths.session.with_extension("json.tmp"),
+            self.paths.session.with_extension("json.corrupt"),
+        ] {
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                cleanup_error = Some(format!("Could not remove {}: {error}", path.display()));
+            }
+        }
+        self.login_token = None;
+        self.password_token = None;
+        self.self_peer = None;
+        self.last_account_id = None;
+        self.account_switched = false;
+        self.cancel_tokens.lock().clear();
+        self.progress.lock().clear();
+        for token in self.download_cancel_tokens.lock().values() {
+            token.cancel();
+        }
+        self.download_cancel_tokens.lock().clear();
+        self.download_progress.lock().clear();
+        self.remote_media.lock().clear();
+        self.target_slot.lock().take();
+        self.peer_refs.lock().clear();
+        let logout_error = match (remote_error, cleanup_error) {
+            (Some(remote), Some(local)) => Some(format!("{remote}. {local}")),
+            (remote, local) => remote.or(local),
+        };
+        {
+            let mut state = self.state.write();
+            state.auth = AuthState::LoggedOut;
+            state.connection = "Online".into();
+            state.account = None;
+            state.chats.clear();
+            state.folders.clear();
+            state.chats_loading = false;
+            state.chats_error = None;
+            state.selected_chat = None;
+            state.topics.clear();
+            state.selected_topic = None;
+            state.chat_files.clear();
+            state.chat_files_chat = None;
+            state.chat_files_topic = None;
+            state.chat_files_loading = false;
+            state.chat_files_has_more = false;
+            state.chat_files_error = None;
+            state.downloads.clear();
+            state.queue.clear();
+            state.total_bytes = 0;
+            state.uploaded_bytes = 0;
+            state.queue_running = false;
+            state.aggregate_speed = 0.0;
+            state.auto_paused = false;
+            state.auto_pause_reason = None;
+            let failed = logout_error.is_some();
+            state.notice = Some(if failed {
+                "Signed out locally, but some cleanup failed. Check your active Telegram sessions."
+                    .into()
+            } else {
+                "Signed out. Your local session was removed.".into()
+            });
+            state.last_error = logout_error;
+        }
+        self.persist();
+        self.notify();
+    }
+
+    async fn select_target(&mut self, chat_id: i64) {
+        // The active job captures its destination when it starts. Allowing a
+        // change mid-run would silently send the remaining files elsewhere.
+        let (running, uploading) = {
+            let state = self.state.read();
+            (
+                state.queue_running,
+                state.queue.iter().any(|item| item.status.is_active()),
+            )
+        };
+        if running || uploading {
+            self.set_error("Pause uploads before changing the destination");
+            return;
+        }
+        let Some(peer_ref) = self.peer_refs.lock().get(&chat_id).copied() else {
+            self.set_error("That chat is not available yet. Refresh your chat list.");
+            return;
+        };
+        let summary = self
+            .state
+            .read()
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
+            .cloned();
+        let Some(summary) = summary else {
+            self.set_error("That chat is no longer in your list.");
+            return;
+        };
+
+        let target = Target {
+            peer: peer_ref,
+            topic: None,
+        };
+        self.target_slot.lock().replace(target);
+
+        {
+            let mut state = self.state.write();
+            state.selected_chat = Some(chat_id);
+            state.selected_topic = None;
+            state.topics.clear();
+            state.topics_loading = summary.forum;
+            state.last_error = None;
+            state.notice = Some(format!("Destination: {}", summary.title));
+        }
+        self.notify();
+
+        if summary.forum
+            && let Some(client) = self.client.clone()
+        {
+            let state = Arc::clone(&self.state);
+            let notifier = Arc::clone(&self.notifier);
+            tokio::spawn(async move {
+                match fetch_topics(&client, peer_ref).await {
+                    Ok(topics) => {
+                        let mut state = state.write();
+                        if state.selected_chat == Some(chat_id) {
+                            state.topics = topics;
+                            state.topics_loading = false;
+                        }
+                    }
+                    Err(error) => {
+                        let mut state = state.write();
+                        if state.selected_chat == Some(chat_id) {
+                            state.topics_loading = false;
+                            state.last_error =
+                                Some(format!("Could not load forum topics: {error}"));
+                        }
+                    }
+                }
+                notifier.notify();
+            });
+        }
+        self.wake.notify_one();
+    }
+
+    fn select_topic(&mut self, topic_id: Option<i32>) {
+        let (running, uploading) = {
+            let state = self.state.read();
+            (
+                state.queue_running,
+                state.queue.iter().any(|item| item.status.is_active()),
+            )
+        };
+        if running || uploading {
+            self.set_error("Pause uploads before changing the forum topic");
+            return;
+        }
+        {
+            let mut slot = self.target_slot.lock();
+            let Some(target) = slot.as_mut() else {
+                drop(slot);
+                self.set_error("Choose a destination chat first");
+                return;
+            };
+            target.topic = topic_id;
+        }
+        self.state.write().selected_topic = topic_id;
+        self.notify();
+    }
+
+    fn load_chat_files(
+        &mut self,
+        chat_id: i64,
+        topic_id: Option<i32>,
+        filter: ChatFileFilter,
+        query: String,
+        reset: bool,
+    ) {
+        let Some(client) = self.client.clone() else {
+            self.set_error("Connect to Telegram first");
+            return;
+        };
+        let Some(peer) = self.peer_refs.lock().get(&chat_id).copied() else {
+            return;
+        };
+        let query = clean_display_text(&query);
+        let chat_title = self
+            .state
+            .read()
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
+            .map(|chat| chat.title.clone())
+            .unwrap_or_default();
+
+        let offset_id = if reset {
+            0
+        } else {
+            self.state
+                .read()
+                .chat_files
+                .iter()
+                .map(|f| f.message_id)
+                .min()
+                .unwrap_or(0)
+        };
+        let _ = self.chat_files_offset_id;
+        self.chat_files_request_id = self.chat_files_request_id.wrapping_add(1);
+        let request_id = self.chat_files_request_id;
+
+        {
+            let mut state = self.state.write();
+            if reset {
+                state.chat_files.clear();
+                state.chat_files_has_more = false;
+            }
+            state.chat_files_chat = Some(chat_id);
+            state.chat_files_topic = topic_id;
+            state.chat_files_filter = filter;
+            state.chat_files_query = query.clone();
+            state.chat_files_loading = true;
+            state.chat_files_error = None;
+        }
+        self.notify();
+
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        let remote_media = Arc::clone(&self.remote_media);
+        let active_req = request_id;
+
+        tokio::spawn(async move {
+            match fetch_chat_files(
+                &client,
+                peer,
+                chat_id,
+                &chat_title,
+                topic_id,
+                filter,
+                &query,
+                offset_id,
+            )
+            .await
+            {
+                Ok((items, media_pairs, next_offset, has_more)) => {
+                    {
+                        let mut cache = remote_media.lock();
+                        if reset && cache.len() > MAX_CHAT_FILES * 2 {
+                            cache.clear();
+                        }
+                        for (msg_id, media) in media_pairs {
+                            cache.insert((chat_id, msg_id), media);
+                        }
+                    }
+                    let mut guard = state.write();
+                    if guard.chat_files_chat != Some(chat_id)
+                        || guard.chat_files_topic != topic_id
+                        || guard.chat_files_filter != filter
+                    {
+                        return;
+                    }
+                    let existing: HashSet<i32> =
+                        guard.chat_files.iter().map(|f| f.message_id).collect();
+                    for item in items {
+                        if guard.chat_files.len() >= MAX_CHAT_FILES {
+                            break;
+                        }
+                        if !existing.contains(&item.message_id) {
+                            guard.chat_files.push(item);
+                        }
+                    }
+                    guard
+                        .chat_files
+                        .sort_by_key(|file| std::cmp::Reverse(file.message_id));
+                    guard.chat_files_loading = false;
+                    guard.chat_files_has_more = has_more && guard.chat_files.len() < MAX_CHAT_FILES;
+                    guard.chat_files_error = None;
+                    let _ = (next_offset, active_req);
+                }
+                Err(err) => {
+                    let mut guard = state.write();
+                    if guard.chat_files_chat == Some(chat_id) {
+                        guard.chat_files_loading = false;
+                        guard.chat_files_error = Some(err);
+                    }
+                }
+            }
+            notifier.notify();
+        });
+    }
+
+    /// Searches files across every chat, group and channel visible to the account.
+    ///
+    /// Telegram's global search cannot be restricted to a peer, so this runs one
+    /// request per media filter and merges the hits. The query is echoed back in
+    /// the snapshot so the UI can ignore results for a query the user has moved on from.
+    fn search_all_files(&mut self, query: String, filter: ChatFileFilter) {
+        let query = clean_display_text(&query);
+        if query.chars().count() < 2 {
+            let mut state = self.state.write();
+            state.global_files.clear();
+            state.global_files_query.clear();
+            state.global_files_loading = false;
+            state.global_files_error = None;
+            drop(state);
+            self.notify();
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            let mut state = self.state.write();
+            state.global_files_loading = false;
+            state.global_files_error = Some("Connect to Telegram first".into());
+            drop(state);
+            self.notify();
+            return;
+        };
+
+        self.global_search_request_id = self.global_search_request_id.wrapping_add(1);
+        let request_id = self.global_search_request_id;
+        let titles: HashMap<i64, String> = {
+            let state = self.state.read();
+            state
+                .chats
+                .iter()
+                .map(|chat| (chat.id, chat.title.clone()))
+                .collect()
+        };
+        {
+            let mut state = self.state.write();
+            state.global_files.clear();
+            state.global_files_query = query.clone();
+            state.global_files_loading = true;
+            state.global_files_error = None;
+        }
+        self.notify();
+
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        tokio::spawn(async move {
+            let result = fetch_global_files(&client, &query, filter, &titles).await;
+            let mut guard = state.write();
+            if guard.global_files_query != query {
+                return;
+            }
+            match result {
+                Ok(items) => {
+                    guard.global_files = items;
+                    guard.global_files_error = None;
+                }
+                Err(err) => {
+                    guard.global_files.clear();
+                    guard.global_files_error = Some(err);
+                }
+            }
+            guard.global_files_loading = false;
+            drop(guard);
+            let _ = request_id;
+            notifier.notify();
+        });
+    }
+
+    fn download_file(&mut self, chat_id: i64, message_id: i32) {
+        if message_id <= 0 {
+            return;
+        }
+        if !self.state.read().auth.is_authenticated() {
+            self.set_error("Sign in before downloading files");
+            return;
+        }
+        if self.peer_refs.lock().get(&chat_id).is_none() {
+            self.set_error("That chat is not available yet");
+            return;
+        }
+        let remote = self
+            .state
+            .read()
+            .chat_files
+            .iter()
+            .find(|f| f.chat_id == chat_id && f.message_id == message_id)
+            .cloned();
+        let Some(remote) = remote else {
+            return;
+        };
+
+        let mut added = false;
+        {
+            let mut state = self.state.write();
+            if state.downloads.len() >= MAX_DOWNLOAD_ITEMS {
+                state.notice =
+                    Some("Download list is full. Clear finished downloads first.".into());
+                drop(state);
+                self.notify();
+                return;
+            }
+            let already_active = state.downloads.iter().any(|d| {
+                d.chat_id == chat_id
+                    && d.message_id == message_id
+                    && matches!(
+                        d.status,
+                        DownloadStatus::Queued | DownloadStatus::Downloading
+                    )
+            });
+            if already_active {
+                state.notice = Some(format!("{} is already queued", remote.file_name));
+            } else {
+                let id = self.next_download_id;
+                self.next_download_id += 1;
+                let safe_name = sanitize_download_filename(
+                    &remote.file_name,
+                    remote.message_id,
+                    ext_for_mime(&remote.mime),
+                );
+                let dest_path = state.download_dir.join(&safe_name);
+                state.downloads.push(DownloadItem {
+                    id,
+                    chat_id,
+                    message_id,
+                    file_name: safe_name,
+                    dest_path,
+                    size: remote.size,
+                    kind: remote.kind,
+                    status: DownloadStatus::Queued,
+                    downloaded: 0,
+                    speed_bps: 0.0,
+                    error: None,
+                });
+                state.notice = Some(format!("Downloading {}", remote.file_name));
+                added = true;
+            }
+        }
+        if added {
+            self.download_wake.notify_one();
+        }
+        self.notify();
+    }
+
+    fn download_all_visible(&mut self) {
+        if !self.state.read().auth.is_authenticated() {
+            return;
+        }
+        let files = self.state.read().chat_files.clone();
+        if files.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        {
+            let mut state = self.state.write();
+            let dir = state.download_dir.clone();
+            for remote in files {
+                if state.downloads.len() >= MAX_DOWNLOAD_ITEMS {
+                    break;
+                }
+                let already = state.downloads.iter().any(|d| {
+                    d.chat_id == remote.chat_id
+                        && d.message_id == remote.message_id
+                        && matches!(
+                            d.status,
+                            DownloadStatus::Queued
+                                | DownloadStatus::Downloading
+                                | DownloadStatus::Completed
+                        )
+                });
+                if already {
+                    continue;
+                }
+                let id = self.next_download_id;
+                self.next_download_id += 1;
+                let safe_name = sanitize_download_filename(
+                    &remote.file_name,
+                    remote.message_id,
+                    ext_for_mime(&remote.mime),
+                );
+                state.downloads.push(DownloadItem {
+                    id,
+                    chat_id: remote.chat_id,
+                    message_id: remote.message_id,
+                    file_name: safe_name.clone(),
+                    dest_path: dir.join(&safe_name),
+                    size: remote.size,
+                    kind: remote.kind,
+                    status: DownloadStatus::Queued,
+                    downloaded: 0,
+                    speed_bps: 0.0,
+                    error: None,
+                });
+                added += 1;
+            }
+            if added > 0 {
+                state.notice = Some(format!("Queued {added} file{} for download", plural(added)));
+            } else {
+                state.notice = Some("All listed files are already queued or saved".into());
+            }
+        }
+        if added > 0 {
+            self.download_wake.notify_one();
+        }
+        self.notify();
+    }
+
+    fn pause_download(&mut self, download_id: u64) {
+        {
+            let mut state = self.state.write();
+            if let Some(item) = state.downloads.iter_mut().find(|d| d.id == download_id)
+                && matches!(
+                    item.status,
+                    DownloadStatus::Queued | DownloadStatus::Downloading
+                )
+            {
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0.0;
+            }
+        }
+        if let Some(token) = self.download_cancel_tokens.lock().get(&download_id) {
+            token.cancel();
+        }
+        self.notify();
+    }
+
+    fn resume_download(&mut self, download_id: u64) {
+        {
+            let mut state = self.state.write();
+            if let Some(item) = state.downloads.iter_mut().find(|d| d.id == download_id)
+                && matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed)
+            {
+                item.status = DownloadStatus::Queued;
+                item.downloaded = 0;
+                item.speed_bps = 0.0;
+                item.error = None;
+            }
+        }
+        self.download_wake.notify_one();
+        self.notify();
+    }
+
+    fn remove_download(&mut self, download_id: u64) {
+        if let Some(token) = self.download_cancel_tokens.lock().remove(&download_id) {
+            token.cancel();
+        }
+        self.download_progress.lock().remove(&download_id);
+        self.state
+            .write()
+            .downloads
+            .retain(|item| item.id != download_id);
+        self.notify();
+    }
+
+    fn clear_completed_downloads(&mut self) {
+        let mut state = self.state.write();
+        let before = state.downloads.len();
+        state
+            .downloads
+            .retain(|item| item.status != DownloadStatus::Completed);
+        let removed = before - state.downloads.len();
+        if removed > 0 {
+            state.notice = Some(format!(
+                "Cleared {removed} finished download{}",
+                plural(removed)
+            ));
+        }
+        drop(state);
+        self.notify();
+    }
+
+    fn set_download_dir(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            self.set_error("Choose an absolute download folder");
+            return;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            self.set_error("Download folder cannot be a symbolic link");
+            return;
+        }
+        {
+            let mut state = self.state.write();
+            state.download_dir = path.clone();
+            state.notice = Some(format!("Downloads will save to {}", path.display()));
+        }
+        self.notify();
+    }
+    async fn enqueue(&mut self, paths: Vec<PathBuf>, mode: UploadMode) {
+        if !self.state.read().auth.is_authenticated() {
+            self.set_error("Sign in before adding files");
+            return;
+        }
+        if paths.is_empty() {
+            return;
+        }
+        // BUG-FIX: Reject any relative paths at the engine level. A relative
+        // path would resolve against whatever working directory the process
+        // happens to use, potentially uploading unintended files.
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| p.is_absolute() && !p.as_os_str().is_empty())
+            .collect();
+        if paths.is_empty() {
+            self.state.write().notice = Some("No valid file paths provided".into());
+            self.notify();
+            return;
+        }
+        let ScanResult { files, skipped } = tokio::task::spawn_blocking(move || scan_paths(paths))
+            .await
+            .unwrap_or_default();
+
+        if files.is_empty() {
+            self.state.write().notice = Some(if skipped == 0 {
+                "No files found in the selection".into()
+            } else {
+                format!(
+                    "No uploadable files found. Skipped {skipped} empty or oversized file{}.",
+                    plural(skipped)
+                )
+            });
+            self.notify();
+            return;
+        }
+
+        let mut added = 0usize;
+        {
+            let mut state = self.state.write();
+            state.settings.mode = mode;
+            let caption = state.settings.caption.clone();
+            for file in files {
+                if state.queue.len() >= MAX_QUEUE_ITEMS {
+                    break;
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                state.queue.push(UploadItem {
+                    id,
+                    path: file.path,
+                    file_name: file.file_name,
+                    size: file.size,
+                    mime: file.mime,
+                    kind: file.kind,
+                    mode,
+                    caption: caption.clone(),
+                    status: ItemStatus::Pending,
+                    uploaded: 0,
+                    speed_bps: 0.0,
+                    error: None,
+                    retry_at: None,
+                    message_id: None,
+                });
+                added += 1;
+            }
+            recalculate_totals(&mut state);
+            state.notice = Some(match skipped {
+                0 => format!("Added {added} file{} to the queue", plural(added)),
+                _ => format!(
+                    "Added {added} file{} · skipped {skipped} empty or oversized file{}",
+                    plural(added),
+                    plural(skipped)
+                ),
+            });
+        }
+        self.persist();
+        self.wake.notify_one();
+        self.notify();
+    }
+
+    fn set_caption(&mut self, item_id: Option<u64>, caption: String) {
+        let caption = clamp_caption(caption);
+        {
+            let mut state = self.state.write();
+            match item_id {
+                Some(id) => {
+                    if let Some(item) = state.queue.iter_mut().find(|item| item.id == id) {
+                        item.caption = caption;
+                    }
+                }
+                None => {
+                    state.settings.caption = caption.clone();
+                    for item in state
+                        .queue
+                        .iter_mut()
+                        .filter(|item| !item.status.is_finished())
+                    {
+                        item.caption = caption.clone();
+                    }
+                }
+            }
+        }
+        self.persist();
+        self.notify();
+    }
+
+    fn set_mode(&mut self, item_id: Option<u64>, mode: UploadMode) {
+        {
+            let mut state = self.state.write();
+            state.settings.mode = mode;
+            match item_id {
+                Some(id) => {
+                    if let Some(item) = state.queue.iter_mut().find(|item| item.id == id) {
+                        item.mode = mode;
+                    }
+                }
+                None => {
+                    for item in &mut state.queue {
+                        item.mode = mode;
+                    }
+                }
+            }
+        }
+        self.persist();
+        self.notify();
+    }
+
+    fn start_queue(&mut self) {
+        if !self.state.read().auth.is_authenticated() {
+            self.set_error("Sign in before starting uploads");
+            return;
+        }
+        if !self.state.read().network_online {
+            self.set_error(
+                "You are offline. Uploads will start automatically when the internet returns.",
+            );
+            return;
+        }
+        if self.target_slot.lock().is_none() {
+            self.set_error("Pick a destination group or channel first");
+            return;
+        }
+        let has_work = {
+            let mut state = self.state.write();
+            state.auto_paused = false;
+            state.auto_pause_reason = None;
+            for item in &mut state.queue {
+                if matches!(item.status, ItemStatus::Paused | ItemStatus::Waiting) {
+                    item.status = ItemStatus::Pending;
+                    item.retry_at = None;
+                    item.uploaded = 0;
+                    item.error = None;
+                }
+            }
+            let work = state.queue.iter().any(|item| {
+                matches!(item.status, ItemStatus::Pending | ItemStatus::RateLimited)
+                    || item.status.is_active()
+            });
+            if work {
+                state.queue_running = true;
+                state.last_error = None;
+            } else {
+                state.notice = Some("Nothing left to upload".into());
+            }
+            work
+        };
+        if has_work {
+            self.wake.notify_one();
+            self.notify();
+        }
+    }
+
+    fn pause_all(&mut self) {
+        {
+            let mut state = self.state.write();
+            state.queue_running = false;
+            state.auto_paused = false;
+            state.auto_pause_reason = None;
+            for item in &mut state.queue {
+                if matches!(
+                    item.status,
+                    ItemStatus::Pending
+                        | ItemStatus::Waiting
+                        | ItemStatus::Uploading
+                        | ItemStatus::Sending
+                ) {
+                    item.status = ItemStatus::Paused;
+                    item.speed_bps = 0.0;
+                }
+            }
+        }
+        for token in self.cancel_tokens.lock().values() {
+            token.cancel();
+        }
+        self.wake.notify_one();
+        self.persist();
+        self.notify();
+    }
+
+    fn pause_item(&mut self, item_id: u64) {
+        {
+            let mut state = self.state.write();
+            if let Some(item) = state.queue.iter_mut().find(|item| item.id == item_id)
+                && !item.status.is_finished()
+                && item.status != ItemStatus::Failed
+            {
+                item.status = ItemStatus::Paused;
+                item.speed_bps = 0.0;
+            }
+        }
+        if let Some(token) = self.cancel_tokens.lock().get(&item_id) {
+            token.cancel();
+        }
+        self.persist();
+        self.notify();
+    }
+
+    fn resume_item(&mut self, item_id: u64) {
+        if !self.state.read().auth.is_authenticated() {
+            self.set_error("Sign in before resuming uploads");
+            return;
+        }
+        if !self.state.read().network_online {
+            self.set_error("You are offline. This file will resume when the internet returns.");
+            return;
+        }
+        if self.target_slot.lock().is_none() {
+            self.set_error("Pick a destination group or channel first");
+            return;
+        }
+        {
+            let mut state = self.state.write();
+            let current = state
+                .queue
+                .iter()
+                .find(|item| item.id == item_id)
+                .map(|item| item.status);
+            match current {
+                Some(ItemStatus::Completed) => return,
+                Some(ItemStatus::Uploading | ItemStatus::Sending) => {
+                    drop(state);
+                    self.set_error("Pause the active upload before resuming it");
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    drop(state);
+                    self.set_error("That file is no longer in the queue");
+                    return;
+                }
+            }
+            if let Some(item) = state.queue.iter_mut().find(|item| item.id == item_id) {
+                item.status = ItemStatus::Pending;
+                item.retry_at = None;
+                item.error = None;
+                item.message_id = None;
+                state.queue_running = true;
+                state.last_error = None;
+            }
+        }
+        self.wake.notify_one();
+        self.notify();
+    }
+
+    fn remove_item(&mut self, item_id: u64) {
+        if let Some(token) = self.cancel_tokens.lock().remove(&item_id) {
+            token.cancel();
+        }
+        self.progress.lock().remove(&item_id);
+        {
+            let mut state = self.state.write();
+            state.queue.retain(|item| item.id != item_id);
+            recalculate_totals(&mut state);
+            state.notice = Some("Removed from the queue".into());
+        }
+        self.persist();
+        self.active_check();
+        self.notify();
+    }
+
+    fn clear_completed(&mut self) {
+        {
+            let mut state = self.state.write();
+            let before = state.queue.len();
+            state
+                .queue
+                .retain(|item| item.status != ItemStatus::Completed);
+            recalculate_totals(&mut state);
+            let removed = before - state.queue.len();
+            state.notice = Some(format!(
+                "Cleared {removed} completed item{}",
+                plural(removed)
+            ));
+        }
+        self.persist();
+        self.notify();
+    }
+
+    fn clear_queue(&mut self) {
+        self.pause_all();
+        {
+            let mut state = self.state.write();
+            state.queue.clear();
+            state.queue_running = false;
+            state.total_bytes = 0;
+            state.uploaded_bytes = 0;
+            state.aggregate_speed = 0.0;
+            state.notice = Some("Queue cleared".into());
+        }
+        self.cancel_tokens.lock().clear();
+        self.progress.lock().clear();
+        self.persist();
+        self.notify();
+    }
+
+    fn move_item(&mut self, item_id: u64, delta: i32) {
+        // BUG-FIX: Clamp delta to [-1, 1] to prevent an attacker (via crafted
+        // command injection) from moving items arbitrarily far in the queue.
+        let delta = delta.clamp(-1, 1);
+        {
+            let mut state = self.state.write();
+            let Some(index) = state.queue.iter().position(|item| item.id == item_id) else {
+                return;
+            };
+            let target = index as i32 + delta;
+            if target < 0 || target as usize >= state.queue.len() {
+                return;
+            }
+            let item = state.queue.remove(index);
+            state.queue.insert(target as usize, item);
+        }
+        self.persist();
+        self.notify();
+    }
+
+    fn active_check(&mut self) {
+        let mut state = self.state.write();
+        let active = state.queue.iter().any(|item| {
+            matches!(
+                item.status,
+                ItemStatus::Pending
+                    | ItemStatus::RateLimited
+                    | ItemStatus::Uploading
+                    | ItemStatus::Sending
+            )
+        });
+        if state.queue_running && !active {
+            state.queue_running = false;
+        }
+    }
+
+    fn persist(&self) {
+        let queue: Vec<PersistedItem> = self
+            .state
+            .read()
+            .queue
+            .iter()
+            .filter(|item| !item.status.is_finished())
+            .map(|item| PersistedItem {
+                path: item.path.clone(),
+                mode: item.mode,
+                caption: item.caption.clone(),
+            })
+            .collect();
+        let _ = write_json_atomic(&self.paths.queue, &PersistedQueue { items: queue });
+    }
+
+    fn set_error(&mut self, message: impl Into<String>) {
+        self.state.write().last_error = Some(message.into());
+        self.notify();
+    }
+
+    fn fail(&mut self, message: impl Into<String>, needs_credentials: bool) {
+        let mut state = self.state.write();
+        state.last_error = Some(message.into());
+        state.connection = if needs_credentials {
+            "Offline".into()
+        } else {
+            "Online".into()
+        };
+        if needs_credentials {
+            state.auth = AuthState::LoggedOut;
+        }
+        drop(state);
+        self.notify();
+    }
+
+    fn notify(&self) {
+        self.notifier.notify();
+    }
+}
+
+/// Probes a few well-known endpoints. Direct IPs avoid depending on DNS, which
+/// may itself be unavailable during an outage.
+async fn probe_network() -> bool {
+    async fn reachable(address: &'static str) -> bool {
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::TcpStream::connect(address)
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+    let (cloudflare, google, telegram) = tokio::join!(
+        reachable("1.1.1.1:443"),
+        reachable("8.8.8.8:53"),
+        reachable("149.154.167.50:443")
+    );
+    cloudflare || google || telegram
+}
+
+/// Watches connectivity for the whole process. When the link drops, active
+/// uploads are cancelled and marked as waiting; when it returns, the same queue
+/// order is restored and the interrupted file is retried instead of skipped.
+async fn network_monitor(
+    state: Arc<RwLock<EngineSnapshot>>,
+    notifier: Arc<Notifier>,
+    wake: Arc<Notify>,
+    cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    target_slot: Arc<Mutex<Option<Target>>>,
+) {
+    loop {
+        let online = probe_network().await;
+        let target_ready = target_slot.lock().is_some();
+        let mut changed = false;
+        let mut cancel_ids: Vec<u64> = Vec::new();
+        let mut resume_queue = false;
+        {
+            let mut state = state.write();
+            if state.network_online != online {
+                state.network_online = online;
+                changed = true;
+            }
+            if !online {
+                let authenticated = state.auth.is_authenticated();
+                let active = state.queue.iter().any(|item| item.status.is_active());
+                if authenticated && (state.queue_running || active) {
+                    state.queue_running = false;
+                    state.auto_paused = true;
+                    state.auto_pause_reason =
+                        Some("Internet connection lost. Uploads resume automatically.".into());
+                    state.aggregate_speed = 0.0;
+                    for item in &mut state.queue {
+                        if item.status.is_active() {
+                            item.status = ItemStatus::Waiting;
+                            item.speed_bps = 0.0;
+                            item.uploaded = 0;
+                            item.error =
+                                Some("Waiting for the internet connection to return".into());
+                            cancel_ids.push(item.id);
+                        }
+                    }
+                    changed = true;
+                }
+            } else if state.auto_paused && state.auth.is_authenticated() {
+                for item in &mut state.queue {
+                    if item.status == ItemStatus::Waiting {
+                        item.status = ItemStatus::Pending;
+                        item.uploaded = 0;
+                        item.speed_bps = 0.0;
+                        item.error = None;
+                        item.retry_at = None;
+                    }
+                }
+                state.auto_paused = false;
+                state.auto_pause_reason = None;
+                let has_work = state.queue.iter().any(|item| {
+                    matches!(item.status, ItemStatus::Pending | ItemStatus::RateLimited)
+                });
+                if has_work && target_ready {
+                    state.queue_running = true;
+                    resume_queue = true;
+                }
+                changed = true;
+            }
+        }
+        for id in cancel_ids {
+            if let Some(token) = cancel_tokens.lock().get(&id) {
+                token.cancel();
+            }
+        }
+        if changed {
+            notifier.notify();
+        }
+        if resume_queue {
+            wake.notify_one();
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+}
+
+/// Starts the engine task. Must be called from within a Tokio runtime.
+pub fn start(paths: AppPaths) -> EngineHandle {
+    Engine::start(paths)
+}
+
+/// Telegram stores users, small groups and channels in separate identifier
+/// namespaces, so their bare numeric IDs can collide. The UI key keeps the
+/// namespace packed into it; using a bare ID here could silently route an
+/// upload to a different peer with the same number.
+const SELF_CHAT_KEY: i64 = i64::MIN;
+
+fn chat_key(id: PeerId) -> i64 {
+    id.bot_api_dialog_id().unwrap_or(SELF_CHAT_KEY)
+}
+
+/// Removes bidirectional overrides, zero-width controls and line breaks from
+/// text supplied by Telegram. Without this a chat name such as
+/// "Saved Messages\u{202E}" can visually impersonate a different destination.
+fn clean_display_text(input: &str) -> String {
+    const MAX_DISPLAY_CHARS: usize = 256;
+    let mut out = String::with_capacity(input.len().min(1024));
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+    for ch in input.chars() {
+        if out_chars >= MAX_DISPLAY_CHARS {
+            break;
+        }
+        if matches!(
+            ch,
+            '\u{061C}'
+                | '\u{00AD}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        ) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                if out_chars >= MAX_DISPLAY_CHARS {
+                    break;
+                }
+                out.push(' ');
+                out_chars += 1;
+                pending_space = false;
+            }
+            if out_chars >= MAX_DISPLAY_CHARS {
+                break;
+            }
+            out.push(ch);
+            out_chars += 1;
+        }
+    }
+    out
+}
+
+fn clamp_caption(caption: String) -> String {
+    // BUG-FIX: Strip Unicode bidirectional override and zero-width control
+    // characters from captions. Without this, an attacker who controls the
+    // queue.json could inject invisible text or reorder displayed characters
+    // in the Telegram message, misleading recipients (homograph/BiDi attack).
+    let sanitized: String = caption
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{200B}'..='\u{200D}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{061C}'
+                    | '\u{00AD}'
+            )
+        })
+        .collect();
+    if sanitized.chars().count() <= MAX_CAPTION_CHARS {
+        sanitized
+    } else {
+        sanitized.chars().take(MAX_CAPTION_CHARS).collect()
+    }
+}
+
+fn clean_title(input: &str, fallback: &str) -> String {
+    let cleaned = clean_display_text(input);
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn account_from_user(user: &User) -> AccountInfo {
+    AccountInfo {
+        id: chat_key(user.id()),
+        name: clean_title(&user.full_name(), "Telegram account"),
+        username: user.username().map(ToOwned::to_owned),
+        phone: user.phone().map(ToOwned::to_owned),
+    }
+}
+
+fn sort_chats(chats: &mut [(ChatSummary, PeerRef)]) {
+    chats.sort_by(|(left, _), (right, _)| {
+        chat_rank(left.kind)
+            .cmp(&chat_rank(right.kind))
+            .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+    });
+}
+
+fn chat_rank(kind: ChatKind) -> u8 {
+    match kind {
+        ChatKind::Saved => 0,
+        ChatKind::Group => 1,
+        ChatKind::Channel => 2,
+        ChatKind::Community => 3,
+        ChatKind::User => 4,
+    }
+}
+
+async fn gather_dialogs(
+    client: &Client,
+    self_peer: Option<PeerRef>,
+) -> Result<(Vec<(ChatSummary, PeerRef)>, Vec<ChatFolder>), String> {
+    let mut chats = collect_dialogs(client).await?;
+    if let Some(peer) = self_peer {
+        let id = chat_key(peer.id);
+        if !chats.iter().any(|(chat, _)| chat.id == id) {
+            chats.push((
+                ChatSummary {
+                    id,
+                    title: "Saved Messages".into(),
+                    username: None,
+                    kind: ChatKind::Saved,
+                    forum: false,
+                    created_by_me: true,
+                    archived: false,
+                },
+                peer,
+            ));
+        }
+    }
+    sort_chats(&mut chats);
+    let folders = gather_folders(client, &chats).await;
+    Ok((chats, folders))
+}
+
+fn install_dialogs(
+    state: &Arc<RwLock<EngineSnapshot>>,
+    peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
+    target_slot: &Arc<Mutex<Option<Target>>>,
+    chats: Vec<(ChatSummary, PeerRef)>,
+    folders: Vec<ChatFolder>,
+    expected_account: Option<i64>,
+) {
+    let mut summaries = Vec::with_capacity(chats.len());
+    let mut refs = HashMap::with_capacity(chats.len());
+    for (chat, peer_ref) in chats {
+        refs.insert(chat.id, peer_ref);
+        summaries.push(chat);
+    }
+
+    // A dialog page can arrive after sign-out or after a different account
+    // signs in. Do not let that stale task restore old peers or route uploads
+    // to the previous account's chats. The identity check and installation
+    // happen under one write lock so the account cannot change in between.
+    let mut state = state.write();
+    if !state.auth.is_authenticated()
+        || state.account.as_ref().map(|account| account.id) != expected_account
+    {
+        return;
+    }
+    *peer_refs.lock() = refs;
+    state.chats = summaries;
+    state.folders = folders;
+    state.chats_loading = false;
+    state.chats_error = None;
+    let selection_missing = state
+        .selected_chat
+        .is_none_or(|id| !state.chats.iter().any(|chat| chat.id == id));
+    if selection_missing {
+        // A refresh can remove the selected chat (left, deleted, or hidden in a
+        // different account). Clear the upload target too, otherwise the queue
+        // could still send to a destination the UI no longer shows.
+        state.selected_chat = None;
+        state.selected_topic = None;
+        state.topics.clear();
+        target_slot.lock().take();
+    }
+}
+
+fn created_channel_id(updates: &tl::enums::Updates) -> Option<i64> {
+    let list = match updates {
+        tl::enums::Updates::Updates(updates) => &updates.updates,
+        tl::enums::Updates::Combined(updates) => &updates.updates,
+        _ => return None,
+    };
+    list.iter().find_map(|update| match update {
+        // The update carries the bare channel ID; convert it to the same
+        // namespace-tagged key used by the destination list.
+        tl::enums::Update::Channel(update) => PeerId::channel(update.channel_id).map(chat_key),
+        _ => None,
+    })
+}
+
+async fn collect_dialogs(client: &Client) -> Result<Vec<(ChatSummary, PeerRef)>, String> {
+    let mut dialogs = client.iter_dialogs();
+    let mut chats = Vec::new();
+    let mut scanned = 0usize;
+    while let Some(dialog) = dialogs
+        .next()
+        .await
+        .map_err(|error| format!("Could not load chats: {error}"))?
+    {
+        scanned += 1;
+        if chats.len() >= MAX_DIALOGS || scanned > MAX_SCANNED_DIALOGS {
+            break;
+        }
+        let summary = summarize_dialog(&dialog);
+        if summary.kind == ChatKind::User {
+            continue;
+        }
+        chats.push((summary, dialog.peer_ref()));
+    }
+    Ok(chats)
+}
+
+fn summarize_dialog(dialog: &grammers_client::peer::Dialog) -> ChatSummary {
+    let peer = dialog.peer();
+    let id = chat_key(peer.id());
+    let username = peer.username().map(ToOwned::to_owned);
+    let archived = matches!(
+        &dialog.raw,
+        tl::enums::Dialog::Dialog(d) if d.folder_id == Some(1)
+    );
+
+    match peer {
+        Peer::User(user) => {
+            let saved = user.is_self();
+            ChatSummary {
+                id,
+                title: if saved {
+                    "Saved Messages".into()
+                } else {
+                    clean_title(&user.full_name(), "Telegram user")
+                },
+                username,
+                kind: if saved {
+                    ChatKind::Saved
+                } else {
+                    ChatKind::User
+                },
+                forum: false,
+                created_by_me: saved,
+                archived,
+            }
+        }
+        Peer::Group(group) => {
+            let (forum, created) = match &group.raw {
+                tl::enums::Chat::Channel(channel) => (channel.forum, channel.creator),
+                tl::enums::Chat::ChannelForbidden(_) => (false, false),
+                tl::enums::Chat::Chat(chat) => (false, chat.creator),
+                _ => (false, false),
+            };
+            ChatSummary {
+                id,
+                title: clean_title(group.title().unwrap_or(""), "Untitled group"),
+                username,
+                kind: ChatKind::Group,
+                forum,
+                created_by_me: created,
+                archived,
+            }
+        }
+        Peer::Channel(channel) => ChatSummary {
+            id,
+            title: clean_title(channel.title(), "Untitled channel"),
+            username,
+            kind: ChatKind::Channel,
+            forum: channel.raw.forum,
+            created_by_me: channel.raw.creator,
+            archived,
+        },
+        Peer::Community(community) => ChatSummary {
+            id,
+            title: clean_title(community.title(), "Untitled group"),
+            username,
+            kind: ChatKind::Community,
+            forum: false,
+            created_by_me: community.raw.creator,
+            archived,
+        },
+    }
+}
+
+fn input_peer_to_chat_key(peer: &tl::enums::InputPeer) -> Option<i64> {
+    match peer {
+        tl::enums::InputPeer::PeerSelf => Some(SELF_CHAT_KEY),
+        tl::enums::InputPeer::Chat(c) => PeerId::chat(c.chat_id).map(chat_key),
+        tl::enums::InputPeer::Channel(c) => PeerId::channel(c.channel_id).map(chat_key),
+        tl::enums::InputPeer::User(u) => PeerId::user(u.user_id).map(chat_key),
+        tl::enums::InputPeer::ChannelFromMessage(c) => PeerId::channel(c.channel_id).map(chat_key),
+        tl::enums::InputPeer::UserFromMessage(u) => PeerId::user(u.user_id).map(chat_key),
+        tl::enums::InputPeer::Empty => None,
+    }
+}
+
+fn text_with_entities_str(val: &tl::enums::TextWithEntities) -> &str {
+    let tl::enums::TextWithEntities::Entities(inner) = val;
+    &inner.text
+}
+
+async fn gather_folders(client: &Client, chats: &[(ChatSummary, PeerRef)]) -> Vec<ChatFolder> {
+    let Ok(response) = client
+        .invoke(&tl::functions::messages::GetDialogFilters {})
+        .await
+    else {
+        return Vec::new();
+    };
+    let tl::enums::messages::DialogFilters::Filters(result) = response;
+    let mut folders = Vec::new();
+    for filter in result.filters {
+        match filter {
+            tl::enums::DialogFilter::Default => {}
+            tl::enums::DialogFilter::Filter(f) => {
+                let title = clean_display_text(text_with_entities_str(&f.title));
+                if title.is_empty() {
+                    continue;
+                }
+                let included: HashSet<i64> = f
+                    .pinned_peers
+                    .iter()
+                    .chain(f.include_peers.iter())
+                    .filter_map(input_peer_to_chat_key)
+                    .collect();
+                let excluded: HashSet<i64> = f
+                    .exclude_peers
+                    .iter()
+                    .filter_map(input_peer_to_chat_key)
+                    .collect();
+
+                let mut chat_ids = Vec::new();
+                for (chat, _) in chats {
+                    if excluded.contains(&chat.id) {
+                        continue;
+                    }
+                    let explicit = included.contains(&chat.id);
+                    let category = match chat.kind {
+                        ChatKind::Group | ChatKind::Community => f.groups,
+                        ChatKind::Channel => f.broadcasts,
+                        ChatKind::Saved => f.contacts || f.non_contacts,
+                        ChatKind::User => f.contacts || f.non_contacts,
+                    };
+                    if explicit || (category && !(f.exclude_archived && chat.archived)) {
+                        chat_ids.push(chat.id);
+                    }
+                }
+                folders.push(ChatFolder {
+                    id: f.id,
+                    title,
+                    chat_ids,
+                });
+            }
+            tl::enums::DialogFilter::Chatlist(c) => {
+                let title = clean_display_text(text_with_entities_str(&c.title));
+                if title.is_empty() {
+                    continue;
+                }
+                let included: HashSet<i64> = c
+                    .pinned_peers
+                    .iter()
+                    .chain(c.include_peers.iter())
+                    .filter_map(input_peer_to_chat_key)
+                    .collect();
+                let chat_ids = chats
+                    .iter()
+                    .filter(|(chat, _)| included.contains(&chat.id))
+                    .map(|(chat, _)| chat.id)
+                    .collect();
+                folders.push(ChatFolder {
+                    id: c.id,
+                    title,
+                    chat_ids,
+                });
+            }
+        }
+    }
+    folders
+}
+
+// The arguments describe one paginated Telegram request; splitting them into a
+// struct would only move the same fields to the call site.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_chat_files(
+    client: &Client,
+    peer: PeerRef,
+    chat_id: i64,
+    chat_title: &str,
+    topic_id: Option<i32>,
+    filter: ChatFileFilter,
+    query: &str,
+    offset_id: i32,
+) -> Result<(Vec<RemoteFileSummary>, Vec<(i32, Media)>, i32, bool), String> {
+    let tl_filters = chat_file_tl_filters(filter);
+
+    let per_limit = if tl_filters.len() > 1 { 35 } else { 60 };
+    let mut items = Vec::new();
+    let mut media_pairs = Vec::new();
+    let mut min_msg_id = i32::MAX;
+    let mut any_more = false;
+    let top_msg = topic_id.filter(|id| *id > 1);
+
+    for tl_filter in tl_filters {
+        let req = tl::functions::messages::Search {
+            peer: peer.into(),
+            q: query.to_string(),
+            from_id: None,
+            saved_peer_id: None,
+            saved_reaction: None,
+            top_msg_id: top_msg,
+            filter: tl_filter,
+            min_date: 0,
+            max_date: 0,
+            offset_id,
+            add_offset: 0,
+            limit: per_limit,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        };
+        let res = client
+            .invoke(&req)
+            .await
+            .map_err(|e| format!("Could not load chat files: {e}"))?;
+        let messages = match res {
+            tl::enums::messages::Messages::Messages(m) => m.messages,
+            tl::enums::messages::Messages::Slice(m) => {
+                if m.messages.len() >= per_limit as usize {
+                    any_more = true;
+                }
+                m.messages
+            }
+            tl::enums::messages::Messages::ChannelMessages(m) => {
+                if m.messages.len() >= per_limit as usize {
+                    any_more = true;
+                }
+                m.messages
+            }
+            tl::enums::messages::Messages::NotModified(_) => continue,
+        };
+        for raw_msg in messages {
+            let tl::enums::Message::Message(msg) = raw_msg else {
+                continue;
+            };
+            let msg_id = msg.id;
+            if msg_id < min_msg_id {
+                min_msg_id = msg_id;
+            }
+            let media = match msg.media {
+                Some(tl::enums::MessageMedia::Document(doc)) => {
+                    Media::Document(Document::from_raw_media(doc))
+                }
+                Some(tl::enums::MessageMedia::Photo(photo)) => {
+                    Media::Photo(Photo::from_raw_media(photo))
+                }
+                _ => continue,
+            };
+            let date_unix = msg.date;
+            let caption = clean_display_text(&msg.message);
+            if let Some(item) =
+                summarize_remote_media(msg_id, chat_id, chat_title, &media, &caption, date_unix)
+            {
+                items.push(item);
+                media_pairs.push((msg_id, media));
+            }
+        }
+    }
+
+    items.sort_by_key(|item| std::cmp::Reverse(item.message_id));
+    let next_offset = if min_msg_id == i32::MAX {
+        offset_id
+    } else {
+        min_msg_id
+    };
+    Ok((items, media_pairs, next_offset, any_more))
+}
+
+/// Media filters to search with. `All` needs three passes because Telegram has
+/// no single filter that spans documents, photos/videos and music.
+fn chat_file_tl_filters(filter: ChatFileFilter) -> Vec<tl::enums::MessagesFilter> {
+    match filter {
+        ChatFileFilter::All => vec![
+            tl::enums::MessagesFilter::InputMessagesFilterDocument,
+            tl::enums::MessagesFilter::InputMessagesFilterPhotoVideo,
+            tl::enums::MessagesFilter::InputMessagesFilterMusic,
+        ],
+        ChatFileFilter::Documents => {
+            vec![tl::enums::MessagesFilter::InputMessagesFilterDocument]
+        }
+        ChatFileFilter::Media => {
+            vec![tl::enums::MessagesFilter::InputMessagesFilterPhotoVideo]
+        }
+        ChatFileFilter::Audio => {
+            vec![tl::enums::MessagesFilter::InputMessagesFilterMusic]
+        }
+    }
+}
+
+/// Yardstick for how many hits a global search returns.
+const MAX_GLOBAL_FILES: usize = 60;
+
+/// Files matching `query` in any chat, group or channel the account can see.
+async fn fetch_global_files(
+    client: &Client,
+    query: &str,
+    filter: ChatFileFilter,
+    titles: &HashMap<i64, String>,
+) -> Result<Vec<RemoteFileSummary>, String> {
+    let tl_filters = chat_file_tl_filters(filter);
+    let per_limit = if tl_filters.len() > 1 {
+        22
+    } else {
+        MAX_GLOBAL_FILES as i32
+    };
+    let mut items: Vec<RemoteFileSummary> = Vec::new();
+    let mut seen: HashSet<(i64, i32)> = HashSet::new();
+    let mut last_error: Option<String> = None;
+
+    for tl_filter in tl_filters {
+        let req = tl::functions::messages::SearchGlobal {
+            broadcasts_only: false,
+            groups_only: false,
+            users_only: false,
+            folder_id: None,
+            community: None,
+            q: query.to_string(),
+            filter: tl_filter,
+            min_date: 0,
+            max_date: 0,
+            offset_rate: 0,
+            offset_peer: tl::enums::InputPeer::Empty,
+            offset_id: 0,
+            limit: per_limit,
+        };
+        let messages = match client.invoke(&req).await {
+            Ok(tl::enums::messages::Messages::Messages(m)) => m.messages,
+            Ok(tl::enums::messages::Messages::Slice(m)) => m.messages,
+            Ok(tl::enums::messages::Messages::ChannelMessages(m)) => m.messages,
+            Ok(tl::enums::messages::Messages::NotModified(_)) => Vec::new(),
+            Err(err) => {
+                last_error = Some(format!("Search failed: {err}"));
+                continue;
+            }
+        };
+        for raw_msg in messages {
+            let tl::enums::Message::Message(msg) = raw_msg else {
+                continue;
+            };
+            let Some(chat_id) = peer_chat_key(&msg.peer_id) else {
+                continue;
+            };
+            let media = match msg.media {
+                Some(tl::enums::MessageMedia::Document(doc)) => {
+                    Media::Document(Document::from_raw_media(doc))
+                }
+                Some(tl::enums::MessageMedia::Photo(photo)) => {
+                    Media::Photo(Photo::from_raw_media(photo))
+                }
+                _ => continue,
+            };
+            if items.len() >= MAX_GLOBAL_FILES {
+                break;
+            }
+            if !seen.insert((chat_id, msg.id)) {
+                continue;
+            }
+            let title = titles.get(&chat_id).cloned().unwrap_or_default();
+            let caption = clean_display_text(&msg.message);
+            if let Some(item) =
+                summarize_remote_media(msg.id, chat_id, &title, &media, &caption, msg.date)
+            {
+                items.push(item);
+            }
+        }
+        if items.len() >= MAX_GLOBAL_FILES {
+            break;
+        }
+    }
+
+    if items.is_empty()
+        && let Some(err) = last_error
+    {
+        return Err(err);
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.date_unix));
+    Ok(items)
+}
+
+/// Describes one downloadable document or photo. Returns `None` for media the
+/// app cannot fetch (animated stickers, polls, geo, and so on).
+fn summarize_remote_media(
+    msg_id: i32,
+    chat_id: i64,
+    chat_title: &str,
+    media: &Media,
+    caption: &str,
+    date_unix: i32,
+) -> Option<RemoteFileSummary> {
+    match media {
+        Media::Document(doc) => {
+            if doc.is_animated() {
+                return None;
+            }
+            let mime = doc
+                .mime_type()
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let kind = classify_remote_mime(&mime);
+            let raw_name = doc.name().unwrap_or("");
+            let file_name = if raw_name.trim().is_empty() {
+                format!("file_{msg_id}.{}", ext_for_mime(&mime))
+            } else {
+                clean_display_text(raw_name)
+            };
+            Some(RemoteFileSummary {
+                message_id: msg_id,
+                chat_id,
+                chat_title: chat_title.to_string(),
+                file_name,
+                size: doc.size().unwrap_or(0) as u64,
+                mime,
+                kind,
+                caption: caption.to_string(),
+                date_unix,
+            })
+        }
+        Media::Photo(photo) => Some(RemoteFileSummary {
+            message_id: msg_id,
+            chat_id,
+            chat_title: chat_title.to_string(),
+            file_name: format!("photo_{msg_id}.jpg"),
+            size: photo.size().unwrap_or(0) as u64,
+            mime: "image/jpeg".into(),
+            kind: MediaKind::Image,
+            caption: caption.to_string(),
+            date_unix,
+        }),
+        _ => None,
+    }
+}
+
+/// Namespace-tagged chat key for the peer a message was posted in.
+fn peer_chat_key(peer: &tl::enums::Peer) -> Option<i64> {
+    match peer {
+        tl::enums::Peer::User(user) => PeerId::user(user.user_id).map(chat_key),
+        tl::enums::Peer::Chat(chat) => PeerId::chat(chat.chat_id).map(chat_key),
+        tl::enums::Peer::Channel(channel) => PeerId::channel(channel.channel_id).map(chat_key),
+    }
+}
+
+fn classify_remote_mime(mime: &str) -> MediaKind {
+    if mime.starts_with("image/") {
+        MediaKind::Image
+    } else if mime.starts_with("video/") {
+        MediaKind::Video
+    } else if mime.starts_with("audio/") {
+        MediaKind::Audio
+    } else {
+        MediaKind::Document
+    }
+}
+
+fn ext_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/x-matroska" => "mkv",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        _ => "bin",
+    }
+}
+async fn fetch_topics(client: &Client, peer: PeerRef) -> Result<Vec<TopicSummary>, String> {
+    let input: tl::enums::InputPeer = peer.into();
+    let request = tl::functions::messages::GetForumTopics {
+        peer: input,
+        q: None,
+        offset_date: 0,
+        offset_id: 0,
+        offset_topic: 0,
+        limit: 100,
+    };
+    let response = client
+        .invoke(&request)
+        .await
+        .map_err(|error| error.to_string())?;
+    let tl::enums::messages::ForumTopics::Topics(result) = response;
+    let mut topics: Vec<TopicSummary> = result
+        .topics
+        .into_iter()
+        .filter_map(|topic| match topic {
+            tl::enums::ForumTopic::Topic(topic) => Some(TopicSummary {
+                id: topic.id,
+                title: clean_display_text(&topic.title),
+                closed: topic.closed,
+            }),
+            tl::enums::ForumTopic::Deleted(_) => None,
+        })
+        .filter(|topic| !topic.title.is_empty())
+        .collect();
+    topics.sort_by_key(|topic| topic.id);
+    if !topics.iter().any(|topic| topic.id == 1) {
+        topics.insert(
+            0,
+            TopicSummary {
+                id: 1,
+                title: "General".into(),
+                closed: false,
+            },
+        );
+    }
+    Ok(topics)
+}
+
+fn load_queue(paths: &AppPaths) -> (Vec<UploadItem>, u64) {
+    let Some(mut persisted) = crate::config::read_json::<PersistedQueue>(&paths.queue) else {
+        return (Vec::new(), 1);
+    };
+    // Bound the work before sorting: a crafted queue.json could otherwise hold
+    // hundreds of thousands of entries and stall startup.
+    persisted.items.truncate(MAX_QUEUE_ITEMS);
+    persisted.items.sort_by(|left, right| {
+        natural::compare_names(&file_name_of(&left.path), &file_name_of(&right.path))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+
+    let mut queue = Vec::new();
+    let mut id = 1u64;
+    for item in persisted.items.into_iter().take(MAX_QUEUE_ITEMS) {
+        // Never restore a relative path (it would resolve against whatever
+        // directory the app happens to start in) or a symlink/junction target.
+        if !item.path.is_absolute() {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&item.path) else {
+            continue;
+        };
+        if is_link(&metadata)
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > MAX_FILE_SIZE
+        {
+            continue;
+        }
+        let probe = uploader_media::probe(&item.path).ok();
+        queue.push(UploadItem {
+            id,
+            file_name: file_name_of(&item.path),
+            path: item.path,
+            size: metadata.len(),
+            mime: probe
+                .as_ref()
+                .map(|probe| probe.mime.clone())
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            kind: probe.map(|probe| probe.kind).unwrap_or(MediaKind::Document),
+            mode: item.mode,
+            caption: clamp_caption(item.caption),
+            status: ItemStatus::Pending,
+            uploaded: 0,
+            speed_bps: 0.0,
+            error: None,
+            retry_at: None,
+            message_id: None,
+        });
+        id += 1;
+    }
+    (queue, id)
+}
+
+fn recalculate_totals(state: &mut EngineSnapshot) {
+    state.total_bytes = state.queue.iter().map(|item| item.size).sum();
+    state.uploaded_bytes = state
+        .queue
+        .iter()
+        .map(|item| item.uploaded.min(item.size))
+        .sum();
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[derive(Default)]
+struct ScanResult {
+    files: Vec<ScannedFile>,
+    skipped: usize,
+}
+
+struct ScannedFile {
+    path: PathBuf,
+    file_name: String,
+    size: u64,
+    mime: String,
+    kind: MediaKind,
+}
+
+fn scan_paths(paths: Vec<PathBuf>) -> ScanResult {
+    let mut seen = HashSet::new();
+    let mut collected = Vec::new();
+    for path in paths {
+        if collected.len() >= MAX_QUEUE_ITEMS {
+            break;
+        }
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(path) = std::path::absolute(&path) else {
+            continue;
+        };
+        let Ok(root) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link(&metadata) {
+            continue;
+        }
+        walk(&path, &root, &mut collected, &mut seen, 0);
+    }
+    natural::sort_paths(&mut collected);
+
+    let mut result = ScanResult::default();
+    for path in collected {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            result.skipped += 1;
+            continue;
+        };
+        if is_link(&metadata)
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > MAX_FILE_SIZE
+        {
+            result.skipped += 1;
+            continue;
+        }
+        match uploader_media::probe(&path) {
+            Ok(probe) => result.files.push(ScannedFile {
+                file_name: probe.file_name,
+                path,
+                size: probe.size,
+                mime: probe.mime,
+                kind: probe.kind,
+            }),
+            Err(_) => result.skipped += 1,
+        }
+    }
+    result
+}
+
+fn walk(
+    path: &Path,
+    root: &Path,
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth > 32 || out.len() >= MAX_QUEUE_ITEMS || seen.len() >= MAX_WALK_ENTRIES {
+        return;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // Directory junctions and symbolic links are reparse points. Following one
+    // would let a folder selected for upload pull in files from anywhere the
+    // user can read (for example the rest of their profile).
+    if is_link(&metadata) {
+        return;
+    }
+    if metadata.is_file() {
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return;
+        };
+        // Defense in depth: never queue a file whose real target is outside the
+        // selected root, even if a reparse point somehow slipped through.
+        if !canonical.starts_with(root) {
+            return;
+        }
+        if seen.insert(canonical) {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    if !metadata.is_dir() {
+        return;
+    }
+    // Check the real directory target before descending. A directory junction
+    // inside the selected folder (which Windows may not classify as a symbolic
+    // link) could otherwise make the scan walk an unrelated, huge tree even
+    // though its files are later rejected. Canonicalizing also deduplicates
+    // junction loops inside the selected root.
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if !canonical.starts_with(root) || !seen.insert(canonical) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_QUEUE_ITEMS || seen.len() >= MAX_WALK_ENTRIES {
+            break;
+        }
+        walk(&entry.path(), root, out, seen, depth + 1);
+    }
+}
+
+/// True for symbolic links and directory junctions on Windows. Cloud
+/// placeholders (for example OneDrive files on demand) are reparse points too,
+/// but `FileType::is_symlink` deliberately excludes them so they stay uploadable.
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PersistedQueue {
+    #[serde(default)]
+    items: Vec<PersistedItem>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedItem {
+    path: PathBuf,
+    #[serde(default)]
+    mode: UploadMode,
+    #[serde(default)]
+    caption: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pluralizes_correctly() {
+        assert_eq!(format!("1 file{}", plural(1)), "1 file");
+        assert_eq!(format!("2 file{}", plural(2)), "2 files");
+    }
+
+    #[test]
+    fn chat_ranking_places_groups_before_users() {
+        assert!(chat_rank(ChatKind::Saved) < chat_rank(ChatKind::Group));
+        assert!(chat_rank(ChatKind::Channel) < chat_rank(ChatKind::User));
+    }
+
+    #[test]
+    fn peer_keys_keep_user_chat_and_channel_namespaces_distinct() {
+        let user = chat_key(PeerId::user(123).unwrap());
+        let chat = chat_key(PeerId::chat(123).unwrap());
+        let channel = chat_key(PeerId::channel(123).unwrap());
+        assert_ne!(user, chat);
+        assert_ne!(chat, channel);
+        assert_ne!(user, channel);
+        assert_ne!(chat_key(PeerId::self_user()), user);
+    }
+}

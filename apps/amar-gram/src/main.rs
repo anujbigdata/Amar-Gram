@@ -1,0 +1,42 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use uploader_engine::AppPaths;
+
+fn main() -> eframe::Result {
+    install_tracing();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("amar-gram")
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Could not start the async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let paths = AppPaths::discover();
+    tracing::info!(directory = %paths.dir.display(), "starting Amar Gram");
+    let handle = runtime.block_on(async { uploader_engine::start(paths) });
+
+    // The runtime stays on the stack for the entire GUI lifetime: all engine tasks
+    // are driven by its worker threads while eframe blocks the main thread.
+    let result = uploader_ui::run(handle);
+    runtime.shutdown_timeout(std::time::Duration::from_millis(750));
+    result
+}
+
+fn install_tracing() {
+    use tracing_subscriber::EnvFilter;
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,amar_gram=debug,uploader_engine=debug"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .with_ansi(false)
+        .try_init();
+}

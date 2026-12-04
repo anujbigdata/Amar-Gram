@@ -1,0 +1,57 @@
+//! Headless Telegram uploader engine.
+//!
+//! The crate owns the Telegram connection, login state machine, chat discovery and
+//! the upload queue. It deliberately depends on no GUI crates so it can be tested
+//! and reused independently from the Windows front end.
+#![forbid(unsafe_code)]
+
+mod config;
+mod crypto;
+mod download;
+mod engine;
+mod natural;
+mod session;
+mod types;
+mod upload;
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+pub use config::{ApiConfig, AppPaths, read_json, write_json_atomic};
+pub use engine::EngineHandle;
+pub use natural::{compare_names, sort_paths};
+pub use types::{
+    AccountInfo, AudioFormat, AuthState, ChatFileFilter, ChatFolder, ChatKind, ChatSummary,
+    DownloadItem, DownloadStatus, EngineCommand, EngineSnapshot, ImageFormat, ItemStatus,
+    NewChatKind, ParseMode, RemoteFileSummary, TopicSummary, UploadItem, UploadMode,
+    UploadSettings, VideoFormat, format_bytes, format_eta, format_speed, now_unix,
+};
+pub use uploader_media::MediaKind;
+
+/// Callback hook used by the engine to wake the GUI.
+#[derive(Default)]
+pub struct Notifier {
+    callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Notifier {
+    pub fn set(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *self.callback.lock() = Some(callback);
+    }
+
+    pub fn notify(&self) {
+        let callback = self.callback.lock().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
+/// Starts the engine on the current Tokio runtime and returns its UI handle.
+///
+/// Must be called from inside a Tokio runtime context (the desktop app builds one
+/// on a dedicated thread).
+pub fn start(paths: AppPaths) -> EngineHandle {
+    engine::start(paths)
+}

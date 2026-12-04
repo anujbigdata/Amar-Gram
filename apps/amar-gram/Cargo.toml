@@ -1,0 +1,20 @@
+[package]
+name = "amar-gram"
+description = "Native Windows 11 Telegram uploader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+uploader-engine.workspace = true
+uploader-ui.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "amar-gram"
+path = "src/main.rs"
