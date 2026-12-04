@@ -26,6 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
+same-file = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 grammers-client = { version = "0.12", features = ["html", "markdown"] }

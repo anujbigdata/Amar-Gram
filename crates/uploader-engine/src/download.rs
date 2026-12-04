@@ -244,7 +244,6 @@ async fn download_one(
         return;
     }
 
-    let final_path = unique_destination_path(&dispatch.item.dest_path);
     let part_path = parent_dir.join(format!(".gram-dl-{id}.part"));
     let _ = tokio::fs::remove_file(&part_path).await;
 
@@ -265,14 +264,27 @@ async fn download_one(
         .await
         {
             Ok(bytes_written) => {
-                if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    mark_failed(state, id, format!("Could not save file: {err}"));
-                    return;
-                }
+                // Reserve the final name only after the transfer completes. Doing
+                // this here (rather than when the item was queued) means two files
+                // with the same remote name cannot both see a free path and then
+                // overwrite each other, and a file created by the user while the
+                // download was running is never replaced.
+                let final_path = match persist_download(&part_path, &dispatch.item.dest_path).await
+                {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        mark_failed(state, id, format!("Could not save file: {err}"));
+                        return;
+                    }
+                };
                 let mut guard = state.write();
                 if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id) {
                     item.status = DownloadStatus::Completed;
+                    item.file_name = final_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| item.file_name.clone());
                     item.dest_path = final_path;
                     item.downloaded = bytes_written;
                     item.size = item.size.max(bytes_written);
@@ -464,7 +476,10 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
             cleaned.push(ch);
         }
     }
-    let trimmed = cleaned.trim().trim_matches('.');
+    // Windows strips trailing spaces and dots from a path component, so a
+    // name such as "NUL ." would otherwise collapse to the reserved device
+    // name "NUL" after this guard. Trim both characters from both ends.
+    let trimmed = cleaned.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
     let mut safe = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         format!("telegram_file_{message_id}.{fallback_ext}")
     } else {
@@ -472,7 +487,14 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
     };
 
     // Guard Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9).
-    let stem = safe.split('.').next().unwrap_or("").to_ascii_uppercase();
+    // Windows also ignores trailing spaces/dots inside the stem, so "NUL .txt"
+    // is checked as "NUL" rather than "NUL ".
+    let stem = safe
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
+        .to_ascii_uppercase();
     if matches!(
         stem.as_str(),
         "CON"
@@ -517,8 +539,8 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
     safe
 }
 
-fn unique_destination_path(desired: &Path) -> PathBuf {
-    if !desired.exists() {
+fn destination_candidate(desired: &Path, index: usize) -> PathBuf {
+    if index == 0 {
         return desired.to_path_buf();
     }
     let parent = desired.parent().unwrap_or_else(|| Path::new("."));
@@ -527,22 +549,69 @@ fn unique_destination_path(desired: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let ext = desired.extension().and_then(|e| e.to_str());
-    for idx in 1..=999 {
-        let candidate_name = match ext {
-            Some(ext) if !ext.is_empty() => format!("{stem} ({idx}).{ext}"),
-            _ => format!("{stem} ({idx})"),
-        };
-        let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
+    let candidate_name = match ext {
+        Some(ext) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
+        _ => format!("{stem} ({index})"),
+    };
+    parent.join(candidate_name)
+}
+
+/// Moves a completed part file to a free final path without replacing any
+/// existing file. create_new atomically claims the name, so concurrent
+/// downloads (or a file the user created mid-transfer) cannot be clobbered by
+/// rename's replace-existing behavior on Windows.
+async fn persist_download(part_path: &Path, desired: &Path) -> std::io::Result<PathBuf> {
+    for index in 0..=999 {
+        let candidate = destination_candidate(desired, index);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(placeholder) => {
+                drop(placeholder);
+                match tokio::fs::rename(part_path, &candidate).await {
+                    Ok(()) => return Ok(candidate),
+                    Err(error) => {
+                        let _ = tokio::fs::remove_file(&candidate).await;
+                        return Err(error);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                // A directory (or a file held without delete sharing) can make
+                // CREATE_NEW fail with AccessDenied instead of AlreadyExists.
+                // If the name is occupied, move on to the next suffix; a real
+                // permission problem on a free name still fails the download.
+                if tokio::fs::symlink_metadata(&candidate).await.is_ok() {
+                    continue;
+                }
+                return Err(error);
+            }
         }
     }
-    desired.to_path_buf()
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no available destination filename",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("amar-gram-{tag}-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn sanitizes_traversal_and_reserved_names() {
@@ -563,5 +632,81 @@ mod tests {
             sanitize_download_filename("a:b*c?d<e>f|g.zip", 1, "zip"),
             "a_b_c_d_e_f_g.zip"
         );
+        // Windows treats trailing spaces/dots as if they were not present. A
+        // name like "NUL ." must not slip past the reserved-device guard.
+        for raw in ["NUL .", "NUL . ", "NUL ..", "NUL..."] {
+            assert_eq!(sanitize_download_filename(raw, 13, "bin"), "_NUL");
+        }
+        assert_eq!(
+            sanitize_download_filename("NUL .txt", 15, "txt"),
+            "_NUL .txt"
+        );
+        assert_eq!(
+            sanitize_download_filename("COM1 .txt", 16, "txt"),
+            "_COM1 .txt"
+        );
+        assert_eq!(
+            sanitize_download_filename("report.pdf .", 14, "pdf"),
+            "report.pdf"
+        );
+    }
+
+    #[test]
+    fn completed_downloads_never_replace_existing_files() {
+        let dir = temp_dir("download-finalize");
+        let desired = dir.join("report.txt");
+        let first_part = dir.join("first.part");
+        let second_part = dir.join("second.part");
+        std::fs::write(&first_part, b"first").unwrap();
+        std::fs::write(&second_part, b"second").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (first, second) = runtime.block_on(async {
+            tokio::join!(
+                persist_download(&first_part, &desired),
+                persist_download(&second_part, &desired)
+            )
+        });
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_ne!(first, second, "two downloads claimed the same path");
+        let mut bodies = vec![
+            std::fs::read(&first).unwrap(),
+            std::fs::read(&second).unwrap(),
+        ];
+        bodies.sort();
+        assert_eq!(bodies, vec![b"first".to_vec(), b"second".to_vec()]);
+        assert!(!first_part.exists());
+        assert!(!second_part.exists());
+
+        // A file that appears while the transfer is running must be preserved.
+        let existing = dir.join("existing.txt");
+        std::fs::write(&existing, b"original").unwrap();
+        let third_part = dir.join("third.part");
+        std::fs::write(&third_part, b"new").unwrap();
+        let saved = runtime
+            .block_on(persist_download(&third_part, &existing))
+            .unwrap();
+        assert_ne!(saved, existing);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"new");
+
+        // A directory with the desired name must also be treated as occupied,
+        // not as a fatal permission error.
+        let folder = dir.join("folder.txt");
+        std::fs::create_dir(&folder).unwrap();
+        let fourth_part = dir.join("fourth.part");
+        std::fs::write(&fourth_part, b"folder").unwrap();
+        let saved = runtime
+            .block_on(persist_download(&fourth_part, &folder))
+            .unwrap();
+        assert_ne!(saved, folder);
+        assert!(folder.is_dir());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"folder");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -367,8 +367,12 @@ async fn open_file(
     // Probe the final component without following a reparse point. This rejects
     // a symlink/junction swapped in after the queue was built, while the actual
     // read still uses a normal handle so OneDrive placeholders can hydrate.
+    // Keep the probe's file identity so the normal handle can be proven to refer
+    // to the same file: otherwise a local process could swap the path between
+    // the probe and the open, upload a different file, and swap it back before
+    // the final symlink check.
     #[cfg(windows)]
-    {
+    let probe_identity = {
         let mut probe_options = tokio::fs::OpenOptions::new();
         probe_options.read(true).custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
         let probe = match probe_options.open(path).await {
@@ -389,7 +393,15 @@ async fn open_file(
             mark_failed(state, id, "File is no longer a regular file".into());
             return None;
         }
-    }
+        let probe_std = probe.into_std().await;
+        match same_file::Handle::from_file(probe_std) {
+            Ok(identity) => identity,
+            Err(error) => {
+                mark_failed(state, id, format!("Cannot inspect file: {error}"));
+                return None;
+            }
+        }
+    };
     let file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
         Err(error) => {
@@ -415,6 +427,33 @@ async fn open_file(
             "File changed since it was added to the queue".into(),
         );
         return None;
+    }
+    // The normal handle must resolve to the exact file the reparse-point probe
+    // inspected. This closes the window where a path is swapped for a different
+    // regular file (or a link that is swapped back) between probe and open.
+    #[cfg(windows)]
+    {
+        let identity = match file.try_clone().await {
+            Ok(clone) => match same_file::Handle::from_file(clone.into_std().await) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    mark_failed(state, id, format!("Cannot inspect file: {error}"));
+                    return None;
+                }
+            },
+            Err(error) => {
+                mark_failed(state, id, format!("Cannot inspect file: {error}"));
+                return None;
+            }
+        };
+        if identity != probe_identity {
+            mark_failed(
+                state,
+                id,
+                "File changed since it was added to the queue".into(),
+            );
+            return None;
+        }
     }
     // Catch a link that replaced the path while the probe handle was open.
     if let Ok(path_metadata) = tokio::fs::symlink_metadata(path).await
@@ -786,5 +825,44 @@ mod tests {
         assert!(!is_network_io(&io::Error::from(
             io::ErrorKind::PermissionDenied
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_identity_detects_a_path_swap_between_probe_and_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("amar-gram-upload-swap-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("payload.bin");
+        std::fs::write(&path, b"AAAA").unwrap();
+
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(&path)
+            .unwrap();
+        let probe_identity = same_file::Handle::from_file(probe).unwrap();
+
+        // A local process swaps in a different file of the same size between
+        // the probe and the normal open. Their identities must differ so the
+        // upload is rejected instead of sending the replacement file.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"BBBB").unwrap();
+        let opened = std::fs::File::open(&path).unwrap();
+        let opened_identity = same_file::Handle::from_file(opened).unwrap();
+        assert_ne!(probe_identity, opened_identity);
+
+        // Reopening the same path still matches, so ordinary uploads pass.
+        let reopened = std::fs::File::open(&path).unwrap();
+        let reopened_identity = same_file::Handle::from_file(reopened).unwrap();
+        assert_eq!(opened_identity, reopened_identity);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

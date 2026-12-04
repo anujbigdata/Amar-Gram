@@ -75,6 +75,9 @@ struct Engine {
     runner_task: Option<tokio::task::JoinHandle<()>>,
     self_peer: Option<PeerRef>,
     last_account_id: Option<i64>,
+    /// Account that owns the persisted upload queue. It can differ from
+    /// `last_account_id` after a restart with a different session.
+    queue_account: Option<i64>,
     account_switched: bool,
     peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
     login_token: Option<LoginToken>,
@@ -96,7 +99,7 @@ struct Engine {
 impl Engine {
     fn start(paths: AppPaths) -> EngineHandle {
         let config = paths.load_config();
-        let (queue, next_id) = load_queue(&paths);
+        let (queue, next_id, queue_account) = load_queue(&paths);
         let total_bytes = queue.iter().map(|item| item.size).sum();
 
         let mut snapshot = EngineSnapshot {
@@ -178,6 +181,7 @@ impl Engine {
             runner_task: None,
             self_peer: None,
             last_account_id: None,
+            queue_account,
             account_switched: false,
             peer_refs,
             login_token: None,
@@ -315,11 +319,15 @@ impl Engine {
 
     async fn adopt_user(&mut self, user: &User) {
         let account = account_from_user(user);
-        let account_changed = self
-            .last_account_id
-            .is_some_and(|previous| previous != account.id);
+        // The queue survives restarts. Its owner is persisted separately from
+        // the session, so a session that now belongs to another Telegram account
+        // must not inherit files queued by the previous account.
+        let clear_previous =
+            should_clear_previous_account(self.last_account_id, self.queue_account, account.id);
+        let queue_was_unowned = self.queue_account.is_none();
         self.last_account_id = Some(account.id);
-        self.account_switched = account_changed;
+        self.queue_account = Some(account.id);
+        self.account_switched = clear_previous;
 
         let self_peer = user.to_ref().await.ok().flatten();
         self.self_peer = self_peer;
@@ -329,6 +337,7 @@ impl Engine {
         // files from the previous account.
         self.target_slot.lock().take();
         self.peer_refs.lock().clear();
+        let mut persist_owner = false;
         {
             let mut state = self.state.write();
             state.account = Some(account);
@@ -349,7 +358,7 @@ impl Engine {
             state.creating_chat = false;
             state.create_chat_done = false;
             state.create_chat_error = None;
-            if account_changed {
+            if clear_previous {
                 state.queue.clear();
                 state.downloads.clear();
                 state.total_bytes = 0;
@@ -358,10 +367,14 @@ impl Engine {
                 state.queue_running = false;
                 state.auto_paused = false;
                 state.auto_pause_reason = None;
+            } else if queue_was_unowned && !state.queue.is_empty() {
+                // Upgrade an older queue file by recording its owner on first
+                // successful sign-in, before it can outlive this session.
+                persist_owner = true;
             }
         }
         self.remote_media.lock().clear();
-        if account_changed {
+        if clear_previous {
             let mut tokens = self.cancel_tokens.lock();
             for token in tokens.values() {
                 token.cancel();
@@ -374,6 +387,8 @@ impl Engine {
             }
             dl_tokens.clear();
             self.download_progress.lock().clear();
+        }
+        if clear_previous || persist_owner {
             self.persist();
         }
     }
@@ -870,7 +885,7 @@ impl Engine {
             }
             Err(SignInError::PasswordRequired(token)) => {
                 self.login_token = None;
-                let hint = token.hint().map(ToOwned::to_owned);
+                let hint = clean_hint(token.hint());
                 self.password_token = Some(token);
                 let mut state = self.state.write();
                 state.auth = AuthState::AwaitingPassword { hint };
@@ -979,6 +994,7 @@ impl Engine {
         self.password_token = None;
         self.self_peer = None;
         self.last_account_id = None;
+        self.queue_account = None;
         self.account_switched = false;
         self.cancel_tokens.lock().clear();
         self.progress.lock().clear();
@@ -1897,9 +1913,8 @@ impl Engine {
     }
 
     fn persist(&self) {
-        let queue: Vec<PersistedItem> = self
-            .state
-            .read()
+        let state = self.state.read();
+        let queue: Vec<PersistedItem> = state
             .queue
             .iter()
             .filter(|item| !item.status.is_finished())
@@ -1909,7 +1924,19 @@ impl Engine {
                 caption: item.caption.clone(),
             })
             .collect();
-        let _ = write_json_atomic(&self.paths.queue, &PersistedQueue { items: queue });
+        let account_id = state
+            .account
+            .as_ref()
+            .map(|account| account.id)
+            .or(self.queue_account);
+        drop(state);
+        let _ = write_json_atomic(
+            &self.paths.queue,
+            &PersistedQueue {
+                items: queue,
+                account_id,
+            },
+        );
     }
 
     fn set_error(&mut self, message: impl Into<String>) {
@@ -2101,6 +2128,12 @@ fn clean_display_text(input: &str) -> String {
         }
     }
     out
+}
+
+/// Telegram's two-step hint is server-supplied text. Apply the same bidi and
+/// control-character filtering as chat names before it reaches the login UI.
+fn clean_hint(hint: Option<&str>) -> Option<String> {
+    hint.map(clean_display_text).filter(|hint| !hint.is_empty())
 }
 
 fn clamp_caption(caption: String) -> String {
@@ -2777,10 +2810,11 @@ async fn fetch_topics(client: &Client, peer: PeerRef) -> Result<Vec<TopicSummary
     Ok(topics)
 }
 
-fn load_queue(paths: &AppPaths) -> (Vec<UploadItem>, u64) {
+fn load_queue(paths: &AppPaths) -> (Vec<UploadItem>, u64, Option<i64>) {
     let Some(mut persisted) = crate::config::read_json::<PersistedQueue>(&paths.queue) else {
-        return (Vec::new(), 1);
+        return (Vec::new(), 1, None);
     };
+    let account_id = persisted.account_id;
     // Bound the work before sorting: a crafted queue.json could otherwise hold
     // hundreds of thousands of entries and stall startup.
     persisted.items.truncate(MAX_QUEUE_ITEMS);
@@ -2829,7 +2863,16 @@ fn load_queue(paths: &AppPaths) -> (Vec<UploadItem>, u64) {
         });
         id += 1;
     }
-    (queue, id)
+    (queue, id, account_id)
+}
+
+fn should_clear_previous_account(
+    last_account: Option<i64>,
+    queue_owner: Option<i64>,
+    account_id: i64,
+) -> bool {
+    last_account.is_some_and(|previous| previous != account_id)
+        || queue_owner.is_some_and(|owner| owner != account_id)
 }
 
 fn recalculate_totals(state: &mut EngineSnapshot) {
@@ -2988,6 +3031,10 @@ fn plural(count: usize) -> &'static str {
 struct PersistedQueue {
     #[serde(default)]
     items: Vec<PersistedItem>,
+    /// Telegram account that created the queue. Missing in older files; it is
+    /// filled in after the first successful sign-in.
+    #[serde(default)]
+    account_id: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3024,5 +3071,67 @@ mod tests {
         assert_ne!(chat, channel);
         assert_ne!(user, channel);
         assert_ne!(chat_key(PeerId::self_user()), user);
+    }
+
+    #[test]
+    fn two_factor_hint_is_sanitized_before_display() {
+        let hint = clean_hint(Some("Bank\u{202E}\ncode")).expect("hint");
+        assert_eq!(hint, "Bank code");
+        assert_eq!(clean_hint(Some("\u{202E}\n")), None);
+    }
+
+    #[test]
+    fn queue_owner_mismatch_is_detected() {
+        // A restart has no previous in-memory account, so the persisted queue
+        // owner is the only evidence that the queue belongs to someone else.
+        assert!(should_clear_previous_account(None, Some(1), 2));
+        assert!(should_clear_previous_account(Some(1), Some(1), 2));
+        assert!(should_clear_previous_account(Some(1), None, 2));
+        // Same account, or a legacy queue with no recorded owner, is kept.
+        assert!(!should_clear_previous_account(Some(2), Some(2), 2));
+        assert!(!should_clear_previous_account(None, Some(2), 2));
+        assert!(!should_clear_previous_account(None, None, 2));
+        assert!(!should_clear_previous_account(Some(2), None, 2));
+    }
+
+    #[test]
+    fn persisted_queue_records_its_account_owner() {
+        let saved = PersistedQueue {
+            items: Vec::new(),
+            account_id: Some(77),
+        };
+        let json = serde_json::to_vec(&saved).unwrap();
+        let loaded: PersistedQueue = serde_json::from_slice(&json).unwrap();
+        assert_eq!(loaded.account_id, Some(77));
+
+        let legacy: PersistedQueue = serde_json::from_slice(br#"{"items":[]}"#).unwrap();
+        assert_eq!(legacy.account_id, None);
+    }
+
+    #[test]
+    fn queue_owner_survives_a_restart_load() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("amar-gram-queue-owner-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue_path = dir.join("queue.json");
+        let saved = PersistedQueue {
+            items: Vec::new(),
+            account_id: Some(42),
+        };
+        std::fs::write(&queue_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let paths = AppPaths {
+            dir: dir.clone(),
+            config: dir.join("config.json"),
+            session: dir.join("session.json"),
+            queue: queue_path,
+        };
+        let (items, next_id, owner) = load_queue(&paths);
+        assert!(items.is_empty());
+        assert_eq!(next_id, 1);
+        assert_eq!(owner, Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

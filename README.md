@@ -13,7 +13,7 @@ Built with **100% pure Rust**:
 | Telegram | `grammers-client` 0.12 (MTProto, no TDLib) |
 | Runtime | Tokio |
 | Media probe | pure-Rust `image`, `infer`, bounded ISO-BMFF header parser |
-| Session storage | atomically-written JSON (no SQLite, no C toolchain) |
+| Session storage | atomically-written DPAPI-encrypted JSON (no SQLite, no C toolchain) |
 
 There is no WebView, no Tauri, no C/C++ dependency and no `unsafe` code
 (`#![forbid(unsafe_code)]` in every crate).
@@ -130,8 +130,8 @@ dependencies. Grammers' default `sqlite-storage` feature pulls in bundled libsql
 which requires a C compiler. This project uses `grammers-session` with
 `default-features = false, features = ["serde"]` and a small pure-Rust `FileSession`
 implementation instead. It stores the home DC, update state, cached peer access hashes
-and the authorization key as JSON, writes atomically through a temporary file, throttles
-saves to at most one every 750 ms, and quarantines corrupt files as
+and the authorization key as DPAPI-encrypted JSON, writes atomically through a temporary
+file, throttles saves to at most one every 750 ms, and quarantines corrupt files as
 `session.json.corrupt` rather than failing to start. Signing out removes the session file
 and both the temporary and quarantined copies. This is the only intentional deviation
 from the SQLite path in the spec.
@@ -161,6 +161,8 @@ no application data to them. Signing out removes the cached session and its temp
 quarantined copies, and clears the queue; clearing the queue never deletes files from
 disk.
 
-Local files are stored as plain JSON protected by your Windows account. The session and
-API hash are not encrypted at rest. Do not commit `config.json`, `session.json` or
-`queue.json`; the repository root ignores those names.
+Local state files are encrypted at rest with Windows DPAPI, scoped to your Windows
+account, including the API hash, session authorization key and upload queue. The queue
+also records which Telegram account created it, so a different account signing in after
+a restart cannot inherit files queued by the previous account. Do not commit
+`config.json`, `session.json` or `queue.json`; the repository root ignores those names.
