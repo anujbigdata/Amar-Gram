@@ -1,6 +1,6 @@
 //! Telegram file download queue controller and safe filesystem destination handling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,12 +91,15 @@ impl DownloadController {
 
     fn dispatch_next(&self) -> Option<DownloadDispatch> {
         let client = self.client.lock().clone()?;
+        // Snapshot active download IDs BEFORE taking the state write lock to match
+        // update_progress's lock order and prevent dispatching a second concurrent
+        // task for an item whose previous task is still unwinding.
+        let active_ids: HashSet<u64> = self.progress.lock().keys().copied().collect();
         let (item, peer) = {
             let mut state = self.state.write();
-            let index = state
-                .downloads
-                .iter()
-                .position(|item| item.status == DownloadStatus::Queued)?;
+            let index = state.downloads.iter().position(|item| {
+                item.status == DownloadStatus::Queued && !active_ids.contains(&item.id)
+            })?;
             let chat_id = state.downloads[index].chat_id;
             let peer = match self.peer_refs.lock().get(&chat_id).copied() {
                 Some(peer) => peer,
@@ -227,25 +230,40 @@ async fn download_one(
         mark_failed(state, id, "Invalid destination folder".into());
         return;
     };
+    if let Err(err) = crate::path_safety::ensure_no_reparse_ancestors(&parent_dir) {
+        mark_failed(state, id, format!("Destination folder is not safe: {err}"));
+        return;
+    }
     if let Err(err) = tokio::fs::create_dir_all(&parent_dir).await {
         mark_failed(state, id, format!("Could not create folder: {err}"));
         return;
     }
 
-    // Verify destination directory is not a symlink/reparse point.
-    if let Ok(meta) = tokio::fs::symlink_metadata(&parent_dir).await
-        && meta.file_type().is_symlink()
-    {
-        mark_failed(
-            state,
-            id,
-            "Destination folder cannot be a symbolic link".into(),
-        );
-        return;
+    // Verify destination directory is a real directory and not a symlink/reparse point.
+    match tokio::fs::symlink_metadata(&parent_dir).await {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            mark_failed(
+                state,
+                id,
+                "Destination folder must be a real directory".into(),
+            );
+            return;
+        }
+        Err(err) => {
+            mark_failed(
+                state,
+                id,
+                format!("Cannot access destination folder: {err}"),
+            );
+            return;
+        }
+        Ok(_) => {}
     }
 
-    let part_path = parent_dir.join(format!(".gram-dl-{id}.part"));
-    let _ = tokio::fs::remove_file(&part_path).await;
+    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+    let part_seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let part_path = parent_dir.join(format!(".gram-dl-{pid}-{id}-{part_seq}.part"));
 
     let mut attempt = 0;
     loop {
@@ -264,6 +282,19 @@ async fn download_one(
         .await
         {
             Ok(bytes_written) => {
+                // If the user paused or removed the download right as the stream
+                // finished, discard the temp part instead of finalizing onto disk.
+                let still_downloading = !dispatch.token.is_cancelled()
+                    && state
+                        .read()
+                        .downloads
+                        .iter()
+                        .find(|i| i.id == id)
+                        .is_some_and(|i| i.status == DownloadStatus::Downloading);
+                if !still_downloading {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return;
+                }
                 // Reserve the final name only after the transfer completes. Doing
                 // this here (rather than when the item was queued) means two files
                 // with the same remote name cannot both see a free path and then
@@ -279,7 +310,9 @@ async fn download_one(
                     }
                 };
                 let mut guard = state.write();
-                if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id) {
+                if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id)
+                    && item.status == DownloadStatus::Downloading
+                {
                     item.status = DownloadStatus::Completed;
                     item.file_name = final_path
                         .file_name()
@@ -328,6 +361,24 @@ async fn download_one(
                 );
                 return;
             }
+            Err(DownloadStreamError::Network(msg)) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let mut guard = state.write();
+                if !guard.network_online {
+                    if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id)
+                        && item.status == DownloadStatus::Downloading
+                    {
+                        item.status = DownloadStatus::Queued;
+                        item.downloaded = 0;
+                        item.speed_bps = 0.0;
+                        item.error = Some("Waiting for internet connection".into());
+                    }
+                    return;
+                }
+                drop(guard);
+                mark_failed(state, id, msg);
+                return;
+            }
             Err(DownloadStreamError::Other(msg)) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 mark_failed(state, id, msg);
@@ -340,6 +391,7 @@ async fn download_one(
 enum DownloadStreamError {
     Cancelled,
     FileRefExpired,
+    Network(String),
     Other(String),
 }
 
@@ -379,6 +431,11 @@ async fn stream_to_part(
             Ok(None) => break,
             Err(InvocationError::Rpc(rpc)) if rpc.name.contains("FILE_REFERENCE") => {
                 return Err(DownloadStreamError::FileRefExpired);
+            }
+            Err(InvocationError::Io(err)) => {
+                return Err(DownloadStreamError::Network(format!(
+                    "Download interrupted: {err}"
+                )));
             }
             Err(err) => {
                 return Err(DownloadStreamError::Other(format!(
@@ -455,27 +512,36 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
     let mut cleaned = String::with_capacity(tail.len().min(180));
     for ch in tail.chars() {
         if ch.is_control()
-            || matches!(
-                ch,
-                '<' | '>'
-                    | ':'
-                    | '"'
-                    | '/'
-                    | '\\'
-                    | '|'
-                    | '?'
-                    | '*'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{FEFF}'
-            )
+            || crate::path_safety::is_unsafe_invisible_or_bidi(ch)
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
         {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
         }
     }
+
+    let mut safe = finalize_safe_component(&cleaned, message_id, fallback_ext);
+
+    if safe.chars().count() > 180 {
+        let ext = Path::new(&safe)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 16)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let take_chars = 180usize.saturating_sub(ext.chars().count());
+        let mut truncated: String = safe.chars().take(take_chars).collect();
+        truncated.push_str(&ext);
+        // Re-run trimming and reserved-name checks after truncation so shortening
+        // can never expose a trailing space/dot or reserved stem.
+        safe = finalize_safe_component(&truncated, message_id, fallback_ext);
+    }
+
+    safe
+}
+
+fn finalize_safe_component(cleaned: &str, message_id: i32, fallback_ext: &str) -> String {
     // Windows strips trailing spaces and dots from a path component, so a
     // name such as "NUL ." would otherwise collapse to the reserved device
     // name "NUL" after this guard. Trim both characters from both ends.
@@ -486,7 +552,7 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
         trimmed.to_string()
     };
 
-    // Guard Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9).
+    // Guard Windows reserved device names (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM0..9, LPT0..9).
     // Windows also ignores trailing spaces/dots inside the stem, so "NUL .txt"
     // is checked as "NUL" rather than "NUL ".
     let stem = safe
@@ -498,9 +564,12 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
     if matches!(
         stem.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -510,6 +579,7 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -522,20 +592,6 @@ pub fn sanitize_download_filename(raw: &str, message_id: i32, fallback_ext: &str
     ) {
         safe.insert(0, '_');
     }
-
-    if safe.chars().count() > 180 {
-        let ext = Path::new(&safe)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| e.len() <= 16)
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
-        let take_chars = 180usize.saturating_sub(ext.chars().count());
-        let mut truncated: String = safe.chars().take(take_chars).collect();
-        truncated.push_str(&ext);
-        safe = truncated;
-    }
-
     safe
 }
 
@@ -544,14 +600,21 @@ fn destination_candidate(desired: &Path, index: usize) -> PathBuf {
         return desired.to_path_buf();
     }
     let parent = desired.parent().unwrap_or_else(|| Path::new("."));
-    let stem = desired
+    let raw_stem = desired
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let ext = desired.extension().and_then(|e| e.to_str());
+    let ext = desired
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    let suffix = format!(" ({index})");
+    let ext_len = ext.map_or(0, |e| e.chars().count() + 1);
+    let max_stem = 180usize.saturating_sub(suffix.chars().count() + ext_len);
+    let stem: String = raw_stem.chars().take(max_stem.max(1)).collect();
     let candidate_name = match ext {
-        Some(ext) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
-        _ => format!("{stem} ({index})"),
+        Some(ext) => format!("{stem}{suffix}.{ext}"),
+        None => format!("{stem}{suffix}"),
     };
     parent.join(candidate_name)
 }
@@ -561,6 +624,7 @@ fn destination_candidate(desired: &Path, index: usize) -> PathBuf {
 /// downloads (or a file the user created mid-transfer) cannot be clobbered by
 /// rename's replace-existing behavior on Windows.
 async fn persist_download(part_path: &Path, desired: &Path) -> std::io::Result<PathBuf> {
+    crate::path_safety::ensure_no_reparse_ancestors(desired)?;
     for index in 0..=999 {
         let candidate = destination_candidate(desired, index);
         match tokio::fs::OpenOptions::new()
@@ -571,11 +635,27 @@ async fn persist_download(part_path: &Path, desired: &Path) -> std::io::Result<P
         {
             Ok(placeholder) => {
                 drop(placeholder);
-                match tokio::fs::rename(part_path, &candidate).await {
-                    Ok(()) => return Ok(candidate),
-                    Err(error) => {
-                        let _ = tokio::fs::remove_file(&candidate).await;
-                        return Err(error);
+                if let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await
+                    && meta.file_type().is_symlink()
+                {
+                    let _ = tokio::fs::remove_file(&candidate).await;
+                    continue;
+                }
+                let mut attempts = 0u8;
+                loop {
+                    match tokio::fs::rename(part_path, &candidate).await {
+                        Ok(()) => return Ok(candidate),
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::PermissionDenied
+                                && attempts < 5 =>
+                        {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Err(error) => {
+                            let _ = tokio::fs::remove_file(&candidate).await;
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -649,6 +729,20 @@ mod tests {
             sanitize_download_filename("report.pdf .", 14, "pdf"),
             "report.pdf"
         );
+        assert_eq!(
+            sanitize_download_filename("CONIN$.txt", 17, "txt"),
+            "_CONIN$.txt"
+        );
+        assert_eq!(sanitize_download_filename("CONOUT$", 18, "bin"), "_CONOUT$");
+        assert_eq!(
+            sanitize_download_filename("doc\u{061C}\u{00AD}\u{E0041}.pdf", 19, "pdf"),
+            "doc___.pdf"
+        );
+        // Truncating over 180 chars must not expose trailing spaces/dots.
+        let long_trailing = format!("{} .toolongextensionname", "a".repeat(178));
+        let cleaned_long = sanitize_download_filename(&long_trailing, 20, "bin");
+        assert!(cleaned_long.chars().count() <= 180);
+        assert!(!cleaned_long.ends_with([' ', '.']));
     }
 
     #[test]

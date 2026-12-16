@@ -478,6 +478,25 @@ pub fn text_field(
     )
 }
 
+pub fn text_field_id(
+    ui: &mut Ui,
+    id: Id,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+    height: f32,
+) -> Response {
+    ui.add_sized(
+        [ui.available_width(), height],
+        TextEdit::singleline(value)
+            .id(id)
+            .hint_text(RichText::new(hint).color(ui.visuals().weak_text_color()))
+            .password(password)
+            .font(TextStyle::Body)
+            .margin(Margin::symmetric(12, 10)),
+    )
+}
+
 /// Properly layered search input: background painted before TextEdit, border/icon/clear on top.
 pub fn search_input(ui: &mut Ui, p: &Palette, value: &mut String, hint: &str) -> Response {
     search_input_id(ui, p, "sidebar_search_edit", value, hint)

@@ -115,6 +115,7 @@ impl GlassBackdrop {
 
         let screen = ctx.content_rect();
         if screen.width() < 2.0 || screen.height() < 2.0 {
+            painter.set(slot, egui::Shape::Noop);
             return;
         }
         let ppp = ctx.pixels_per_point().max(0.5);

@@ -92,12 +92,22 @@ impl FileProbe {
 }
 
 /// Sniff MIME type and size. Reads at most 8 KiB from disk.
+/// Rejects symbolic links and non-regular files.
 pub fn probe(path: impl AsRef<Path>) -> Result<FileProbe, MediaError> {
     let path = path.as_ref().to_path_buf();
-    let metadata = std::fs::metadata(&path).map_err(|source| MediaError::Io {
+    let metadata = std::fs::symlink_metadata(&path).map_err(|source| MediaError::Io {
         path: path.clone(),
         source,
     })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(MediaError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ),
+        });
+    }
     let size = metadata.len();
     let file_name = path
         .file_name()
@@ -134,6 +144,12 @@ pub fn probe(path: impl AsRef<Path>) -> Result<FileProbe, MediaError> {
     })
 }
 
+/// True for raster image formats accepted by Telegram's photo upload endpoint.
+/// Vector/specialized image types (such as SVG, TIFF, or ICO) should upload as documents.
+pub fn is_telegram_photo_mime(mime: &str) -> bool {
+    matches!(mime, "image/jpeg" | "image/png" | "image/webp")
+}
+
 /// Probe a file and, when possible, extract dimensions and a thumbnail.
 ///
 /// Thumbnails are capped at 320 px on the longest edge and at 200 KiB of JPEG
@@ -146,11 +162,11 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaError> {
 
     match probe.kind {
         MediaKind::Image => {
-            let mut reader = ImageReader::open(&probe.path)
-                .map_err(|source| MediaError::Io {
-                    path: probe.path.clone(),
-                    source,
-                })?
+            let file = File::open(&probe.path).map_err(|source| MediaError::Io {
+                path: probe.path.clone(),
+                source,
+            })?;
+            let mut reader = ImageReader::new(std::io::BufReader::new(file))
                 .with_guessed_format()
                 .map_err(|source| MediaError::Io {
                     path: probe.path.clone(),
@@ -183,6 +199,19 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaError> {
         video,
         thumbnail,
     })
+}
+
+/// Parses bounded ISO-BMFF video dimensions and duration from an already-opened
+/// and verified file handle, avoiding path re-resolution (TOCTOU).
+pub fn inspect_video_file(file: &mut File, path_hint: &Path) -> Result<VideoMetadata, MediaError> {
+    let size = file
+        .metadata()
+        .map_err(|source| MediaError::Io {
+            path: path_hint.to_path_buf(),
+            source,
+        })?
+        .len();
+    read_video_metadata_from_reader(file, size, path_hint)
 }
 
 fn classify_mime(mime: &str) -> MediaKind {
@@ -221,16 +250,17 @@ fn read_video_metadata(path: &Path) -> Result<VideoMetadata, MediaError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let size = file
-        .metadata()
-        .map_err(|source| MediaError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .len();
+    inspect_video_file(&mut file, path)
+}
+
+fn read_video_metadata_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    size: u64,
+    path: &Path,
+) -> Result<VideoMetadata, MediaError> {
     let mut info = Mp4Info::default();
     let mut boxes = 0usize;
-    read_mp4_boxes(&mut file, 0, size, 0, &mut info, &mut boxes, path)?;
+    read_mp4_boxes(reader, 0, size, 0, &mut info, &mut boxes, path)?;
 
     let Some(timescale) = info.timescale.filter(|value| *value > 0) else {
         return Err(mp4_error(path, "missing movie timescale"));
@@ -531,5 +561,15 @@ mod tests {
         assert_eq!(probe.kind, MediaKind::Document);
         assert!(probe.within_size_limit());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn restricts_telegram_photo_mime_to_supported_raster_formats() {
+        assert!(is_telegram_photo_mime("image/jpeg"));
+        assert!(is_telegram_photo_mime("image/png"));
+        assert!(is_telegram_photo_mime("image/webp"));
+        assert!(!is_telegram_photo_mime("image/svg+xml"));
+        assert!(!is_telegram_photo_mime("image/tiff"));
+        assert!(!is_telegram_photo_mime("image/x-icon"));
     }
 }

@@ -16,6 +16,17 @@ use std::sync::Arc;
 use eframe::egui;
 use uploader_engine::EngineHandle;
 
+pub fn show_already_running_dialog() {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Amar Gram is already running")
+        .set_description(
+            "Another Amar Gram window is already using this profile. Close it before opening a new one.",
+        )
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
 /// Launch the native window and drive the application until the user closes it.
 ///
 /// The engine handle must already be connected to a live Tokio runtime; the caller

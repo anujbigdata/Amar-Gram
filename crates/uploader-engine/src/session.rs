@@ -81,44 +81,49 @@ impl FileSession {
         let path = path.as_ref().to_path_buf();
         let mut data = SessionData::default();
 
-        if path.exists() {
-            match std::fs::File::open(&path)
-                .map_err(FileSessionError::from)
-                .and_then(|file| {
-                    let mut bytes = Vec::new();
-                    file.take(MAX_SESSION_BYTES + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(FileSessionError::from)?;
-                    if bytes.len() as u64 > MAX_SESSION_BYTES {
-                        return Err(FileSessionError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "session file is too large",
-                        )));
-                    }
-                    let (plain, was_encrypted) =
-                        crate::crypto::unprotect_bytes(&bytes).map_err(FileSessionError::from)?;
-                    let saved = serde_json::from_slice::<PersistedSession>(&plain)
-                        .map_err(FileSessionError::from)?;
-                    Ok((saved, plain, was_encrypted))
-                }) {
-                Ok((saved, plain, was_encrypted)) => {
-                    data.home_dc = saved.home_dc;
-                    for option in saved.dc_options {
-                        data.dc_options.insert(option.id, option);
-                    }
-                    for peer in saved.peer_infos {
-                        data.peer_infos.insert(peer.id(), peer);
-                    }
-                    data.updates_state = saved.updates_state;
-                    if !was_encrypted {
-                        // Transparently migrate legacy plaintext session to DPAPI-encrypted storage.
-                        let _ = crate::config::write_bytes_atomic(&path, &plain);
-                    }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(FileSessionError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "session file cannot be a symbolic link",
+                    )));
                 }
-                Err(_) => {
-                    let _ = std::fs::rename(&path, path.with_extension("json.corrupt"));
+                let file = std::fs::File::open(&path)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_SESSION_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_SESSION_BYTES {
+                    quarantine_corrupt_session(&path, &bytes);
+                } else {
+                    match crate::crypto::unprotect_bytes(&bytes)
+                        .map_err(FileSessionError::from)
+                        .and_then(|(plain, was_encrypted)| {
+                            let saved = serde_json::from_slice::<PersistedSession>(&plain)?;
+                            Ok((saved, plain, was_encrypted))
+                        }) {
+                        Ok((saved, plain, was_encrypted)) => {
+                            data.home_dc = saved.home_dc;
+                            for option in saved.dc_options {
+                                data.dc_options.insert(option.id, option);
+                            }
+                            for peer in saved.peer_infos {
+                                data.peer_infos.insert(peer.id(), peer);
+                            }
+                            data.updates_state = saved.updates_state;
+                            if !was_encrypted {
+                                // Transparently migrate legacy plaintext session to DPAPI-encrypted storage.
+                                let _ = crate::config::write_bytes_atomic(&path, &plain);
+                            }
+                        }
+                        Err(err) if is_corruption_error(&err) => {
+                            quarantine_corrupt_session(&path, &bytes);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(FileSessionError::Io(err)),
         }
 
         Ok(Self {
@@ -202,6 +207,32 @@ impl FileSession {
     fn with_data<T>(&self, f: impl FnOnce(&mut SessionData) -> T) -> Result<T, FileSessionError> {
         let mut data = self.data.lock().map_err(|_| FileSessionError::Poisoned)?;
         Ok(f(&mut data))
+    }
+}
+
+fn is_corruption_error(err: &FileSessionError) -> bool {
+    match err {
+        FileSessionError::Json(_) => true,
+        FileSessionError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+        ),
+        FileSessionError::Poisoned => false,
+    }
+}
+
+/// Quarantines corrupt encrypted sessions as `session.json.corrupt`. If a
+/// corrupt file was unencrypted legacy bytes, protect it via DPAPI first (or
+/// remove it) so partial auth keys are never stranded in plaintext on disk.
+fn quarantine_corrupt_session(path: &Path, raw: &[u8]) {
+    let corrupt_path = path.with_extension("json.corrupt");
+    if raw.starts_with(crate::crypto::ENCRYPTED_MAGIC) {
+        let _ = std::fs::rename(path, &corrupt_path);
+    } else {
+        if !raw.is_empty() {
+            let _ = crate::config::write_bytes_atomic(&corrupt_path, raw);
+        }
+        let _ = std::fs::remove_file(path);
     }
 }
 

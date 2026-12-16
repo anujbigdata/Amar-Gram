@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -346,6 +347,7 @@ impl ItemStatus {
 pub struct UploadItem {
     pub id: u64,
     pub path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
     pub file_name: String,
     pub size: u64,
     pub mime: String,
@@ -461,6 +463,8 @@ pub struct EngineSnapshot {
     pub uploaded_bytes: u64,
     pub total_bytes: u64,
     pub notice: Option<String>,
+    pub notice_is_error: bool,
+    pub notice_seq: u64,
     pub last_error: Option<String>,
 }
 
@@ -509,8 +513,23 @@ impl Default for EngineSnapshot {
             uploaded_bytes: 0,
             total_bytes: 0,
             notice: None,
+            notice_is_error: false,
+            notice_seq: 0,
             last_error: None,
         }
+    }
+}
+
+impl EngineSnapshot {
+    pub(crate) fn set_notice(&mut self, message: impl Into<String>, is_error: bool) {
+        self.notice = Some(message.into());
+        self.notice_is_error = is_error;
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_notice(&mut self) {
+        self.notice = None;
+        self.notice_is_error = false;
     }
 }
 
@@ -627,7 +646,7 @@ impl NewChatKind {
 }
 
 /// Commands accepted by the headless engine.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum EngineCommand {
     ConfigureApi {
         api_id: i32,
@@ -739,6 +758,153 @@ pub enum EngineCommand {
     DismissError,
 }
 
+impl fmt::Debug for EngineCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConfigureApi { api_id, .. } => f
+                .debug_struct("ConfigureApi")
+                .field("api_id", api_id)
+                .field("api_hash", &"<redacted>")
+                .finish(),
+            Self::RequestLoginCode { .. } => f
+                .debug_struct("RequestLoginCode")
+                .field("phone", &"<redacted>")
+                .finish(),
+            Self::SubmitLoginCode { .. } => f
+                .debug_struct("SubmitLoginCode")
+                .field("code", &"<redacted>")
+                .finish(),
+            Self::SubmitTwoFactorPassword { .. } => f
+                .debug_struct("SubmitTwoFactorPassword")
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::Logout => f.write_str("Logout"),
+            Self::RefreshDialogs => f.write_str("RefreshDialogs"),
+            Self::CreateChat { kind, title, .. } => f
+                .debug_struct("CreateChat")
+                .field("kind", kind)
+                .field("title", title)
+                .finish(),
+            Self::SelectTarget { chat_id } => f
+                .debug_struct("SelectTarget")
+                .field("chat_id", chat_id)
+                .finish(),
+            Self::SelectTopic { topic_id } => f
+                .debug_struct("SelectTopic")
+                .field("topic_id", topic_id)
+                .finish(),
+            Self::LoadChatFiles {
+                chat_id,
+                topic_id,
+                filter,
+                query,
+                reset,
+            } => f
+                .debug_struct("LoadChatFiles")
+                .field("chat_id", chat_id)
+                .field("topic_id", topic_id)
+                .field("filter", filter)
+                .field("query", query)
+                .field("reset", reset)
+                .finish(),
+            Self::SearchAllFiles { query, filter } => f
+                .debug_struct("SearchAllFiles")
+                .field("query", query)
+                .field("filter", filter)
+                .finish(),
+            Self::DownloadFile {
+                chat_id,
+                message_id,
+            } => f
+                .debug_struct("DownloadFile")
+                .field("chat_id", chat_id)
+                .field("message_id", message_id)
+                .finish(),
+            Self::DownloadAllVisibleFiles => f.write_str("DownloadAllVisibleFiles"),
+            Self::PauseDownload { download_id } => f
+                .debug_struct("PauseDownload")
+                .field("download_id", download_id)
+                .finish(),
+            Self::ResumeDownload { download_id } => f
+                .debug_struct("ResumeDownload")
+                .field("download_id", download_id)
+                .finish(),
+            Self::RemoveDownload { download_id } => f
+                .debug_struct("RemoveDownload")
+                .field("download_id", download_id)
+                .finish(),
+            Self::ClearCompletedDownloads => f.write_str("ClearCompletedDownloads"),
+            Self::SetDownloadDir { path } => f
+                .debug_struct("SetDownloadDir")
+                .field("path", path)
+                .finish(),
+            Self::EnqueuePaths { paths, mode } => f
+                .debug_struct("EnqueuePaths")
+                .field("count", &paths.len())
+                .field("mode", mode)
+                .finish(),
+            Self::SetCaption { item_id, .. } => f
+                .debug_struct("SetCaption")
+                .field("item_id", item_id)
+                .finish(),
+            Self::SetParseMode { parse_mode } => f
+                .debug_struct("SetParseMode")
+                .field("parse_mode", parse_mode)
+                .finish(),
+            Self::SetMode { item_id, mode } => f
+                .debug_struct("SetMode")
+                .field("item_id", item_id)
+                .field("mode", mode)
+                .finish(),
+            Self::SetImageFormat { format } => f
+                .debug_struct("SetImageFormat")
+                .field("format", format)
+                .finish(),
+            Self::SetVideoFormat { format } => f
+                .debug_struct("SetVideoFormat")
+                .field("format", format)
+                .finish(),
+            Self::SetAudioFormat { format } => f
+                .debug_struct("SetAudioFormat")
+                .field("format", format)
+                .finish(),
+            Self::SetSilent { silent } => {
+                f.debug_struct("SetSilent").field("silent", silent).finish()
+            }
+            Self::SetConcurrency { max_concurrent } => f
+                .debug_struct("SetConcurrency")
+                .field("max_concurrent", max_concurrent)
+                .finish(),
+            Self::StartQueue => f.write_str("StartQueue"),
+            Self::PauseAll => f.write_str("PauseAll"),
+            Self::PauseItem { item_id } => f
+                .debug_struct("PauseItem")
+                .field("item_id", item_id)
+                .finish(),
+            Self::ResumeItem { item_id } => f
+                .debug_struct("ResumeItem")
+                .field("item_id", item_id)
+                .finish(),
+            Self::RetryItem { item_id } => f
+                .debug_struct("RetryItem")
+                .field("item_id", item_id)
+                .finish(),
+            Self::RemoveItem { item_id } => f
+                .debug_struct("RemoveItem")
+                .field("item_id", item_id)
+                .finish(),
+            Self::ClearCompleted => f.write_str("ClearCompleted"),
+            Self::ClearQueue => f.write_str("ClearQueue"),
+            Self::MoveItem { item_id, delta } => f
+                .debug_struct("MoveItem")
+                .field("item_id", item_id)
+                .field("delta", delta)
+                .finish(),
+            Self::DismissError => f.write_str("DismissError"),
+        }
+    }
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -782,5 +948,37 @@ pub fn format_eta(seconds: f64) -> String {
         )
     } else {
         format!("{:02}:{:02}", total / 60, total % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_debug_redacts_credentials_and_secrets() {
+        let cmds = [
+            EngineCommand::ConfigureApi {
+                api_id: 12345,
+                api_hash: "super_secret_hash_value_01234567".into(),
+            },
+            EngineCommand::RequestLoginCode {
+                phone: "+15551234567".into(),
+            },
+            EngineCommand::SubmitLoginCode {
+                code: "98765".into(),
+            },
+            EngineCommand::SubmitTwoFactorPassword {
+                password: "my-2fa-password".into(),
+            },
+        ];
+        for cmd in cmds {
+            let text = format!("{cmd:?}");
+            assert!(!text.contains("super_secret_hash_value"));
+            assert!(!text.contains("+15551234567"));
+            assert!(!text.contains("98765"));
+            assert!(!text.contains("my-2fa-password"));
+            assert!(text.contains("<redacted>"));
+        }
     }
 }

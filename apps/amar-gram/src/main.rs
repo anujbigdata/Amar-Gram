@@ -19,6 +19,18 @@ fn main() -> eframe::Result {
     };
 
     let paths = AppPaths::discover();
+    let _instance_lock = match paths.try_lock_instance() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            tracing::warn!(directory = %paths.dir.display(), "another Amar Gram instance is already running");
+            uploader_ui::show_already_running_dialog();
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not acquire instance lock");
+            return Ok(());
+        }
+    };
     tracing::info!(directory = %paths.dir.display(), "starting Amar Gram");
     let handle = runtime.block_on(async { uploader_engine::start(paths) });
 

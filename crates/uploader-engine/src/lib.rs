@@ -10,6 +10,7 @@ mod crypto;
 mod download;
 mod engine;
 mod natural;
+mod path_safety;
 mod session;
 mod types;
 mod upload;
@@ -18,9 +19,10 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-pub use config::{ApiConfig, AppPaths, read_json, write_json_atomic};
+pub use config::{ApiConfig, AppPaths, InstanceLock, read_json, write_json_atomic};
 pub use engine::EngineHandle;
 pub use natural::{compare_names, sort_paths};
+pub use path_safety::{clean_display_text, ensure_safe_local_directory, is_safe_local_directory};
 pub use types::{
     AccountInfo, AudioFormat, AuthState, ChatFileFilter, ChatFolder, ChatKind, ChatSummary,
     DownloadItem, DownloadStatus, EngineCommand, EngineSnapshot, ImageFormat, ItemStatus,

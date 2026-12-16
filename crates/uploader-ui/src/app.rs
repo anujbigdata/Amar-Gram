@@ -96,6 +96,7 @@ pub struct UploaderApp {
     filter: ChatFilter,
     /// Debounce state for the cross-chat file search driven by `search`.
     global_search_sent: String,
+    global_search_dispatched: bool,
     global_search_at: Instant,
     /// By default (false) only groups & channels created by the user are shown.
     /// Toggling this button reveals joined groups & channels as well.
@@ -133,9 +134,10 @@ pub struct UploaderApp {
     editing_caption: Option<u64>,
     caption_item_draft: String,
 
-    last_notice: Option<String>,
+    last_notice_seq: u64,
     toast: Option<ToastState>,
     last_auth: Option<AuthState>,
+    last_account_id: Option<i64>,
     last_dir: Option<PathBuf>,
 }
 
@@ -192,6 +194,7 @@ impl UploaderApp {
             search: String::new(),
             filter: ChatFilter::All,
             global_search_sent: String::new(),
+            global_search_dispatched: true,
             global_search_at: Instant::now(),
             show_joined: false,
             selected_folder: None,
@@ -219,19 +222,24 @@ impl UploaderApp {
             caption_dirty_at: None,
             editing_caption: None,
             caption_item_draft: String::new(),
-            last_notice: None,
+            last_notice_seq: 0,
             toast: None,
             last_auth: None,
+            last_account_id: None,
             last_dir: None,
         };
         app.caption_draft = app.snapshot.settings.caption.clone();
         app.last_auth = Some(app.snapshot.auth.clone());
+        app.last_account_id = app.snapshot.account.as_ref().map(|a| a.id);
+        app.last_notice_seq = app.snapshot.notice_seq;
         app
     }
 
-    fn sync(&mut self) {
+    fn sync(&mut self, ctx: &egui::Context) {
         let next = self.engine.snapshot();
-        if Some(&next.auth) != self.last_auth.as_ref() {
+        let next_account_id = next.account.as_ref().map(|a| a.id);
+        let account_changed = next_account_id != self.last_account_id;
+        if Some(&next.auth) != self.last_auth.as_ref() || account_changed {
             if next.auth.is_authenticated() {
                 self.password_input.clear();
                 self.code_input.clear();
@@ -240,6 +248,8 @@ impl UploaderApp {
                 self.submitted_phone.clear();
                 self.form_error = None;
                 self.show_credentials = false;
+                clear_text_edit_state(ctx, Id::unique("login-api-hash"));
+                clear_text_edit_state(ctx, Id::unique("login-2fa-password"));
             }
             if matches!(next.auth, AuthState::AwaitingCode) {
                 self.code_input.clear();
@@ -247,12 +257,36 @@ impl UploaderApp {
             if matches!(next.auth, AuthState::AwaitingPassword { .. }) {
                 self.password_input.clear();
                 self.show_password = false;
+                clear_text_edit_state(ctx, Id::unique("login-2fa-password"));
             }
-            if matches!(next.auth, AuthState::NeedsCredentials) && self.api_id_input.is_empty() {
+            if matches!(next.auth, AuthState::NeedsCredentials)
+                && self.api_id_input.is_empty()
+                && next.api_id > 0
+            {
                 self.api_id_input = next.api_id.to_string();
+            }
+            if !next.auth.is_authenticated() || account_changed {
+                self.caption_draft = if next.auth.is_authenticated() {
+                    next.settings.caption.clone()
+                } else {
+                    String::new()
+                };
+                self.caption_dirty_at = None;
+                self.editing_caption = None;
+                self.caption_item_draft.clear();
+                self.confirm_clear = false;
+                self.confirm_logout = false;
+                self.help_open = false;
+                self.search.clear();
+                self.file_search.clear();
+                self.global_search_sent.clear();
+                self.global_search_dispatched = true;
+                self.last_dir = None;
+                self.last_loaded_files_key = None;
             }
             self.form_error = None;
             self.last_auth = Some(next.auth.clone());
+            self.last_account_id = next_account_id;
         }
         if let Some(folder_id) = self.selected_folder
             && !next.folders.iter().any(|f| f.id == folder_id)
@@ -282,23 +316,20 @@ impl UploaderApp {
             self.create_pending = false;
             self.last_loaded_files_key = None;
         }
-        if next.notice != self.last_notice {
+        if next.notice_seq != self.last_notice_seq {
+            self.last_notice_seq = next.notice_seq;
             if let Some(notice) = next.notice.clone() {
-                let lower = notice.to_lowercase();
-                let kind = if lower.contains("fail") || lower.contains("could not") {
+                let kind = if next.notice_is_error {
                     ToastKind::Error
                 } else {
                     ToastKind::Info
                 };
                 self.toast = Some(ToastState {
-                    text: notice.clone(),
+                    text: notice,
                     kind,
                     until: Instant::now() + Duration::from_secs(4),
                     dismissing_at: None,
                 });
-                self.last_notice = Some(notice);
-            } else {
-                self.last_notice = None;
             }
         }
         self.snapshot = next;
@@ -414,6 +445,17 @@ impl UploaderApp {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
+    fn flush_pending_caption(&mut self) {
+        if self.caption_dirty_at.take().is_some()
+            && self.caption_draft != self.snapshot.settings.caption
+        {
+            self.send(EngineCommand::SetCaption {
+                item_id: None,
+                caption: self.caption_draft.clone(),
+            });
+        }
+    }
+
     fn send_caption_if_due(&mut self) {
         let Some(changed_at) = self.caption_dirty_at else {
             return;
@@ -421,24 +463,21 @@ impl UploaderApp {
         if changed_at.elapsed() < Duration::from_millis(500) {
             return;
         }
-        if self.caption_draft != self.snapshot.settings.caption {
-            self.send(EngineCommand::SetCaption {
-                item_id: None,
-                caption: self.caption_draft.clone(),
-            });
-        }
-        self.caption_dirty_at = None;
+        self.flush_pending_caption();
     }
 
     fn open_data_folder(&mut self) {
         let paths = AppPaths::discover();
-        let _ = open::that(paths.dir);
+        open_safe_directory(paths.dir);
     }
 
     fn open_download_folder(&mut self) {
         let dir = self.snapshot.download_dir.clone();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = open::that(dir);
+        std::thread::spawn(move || {
+            if uploader_engine::ensure_safe_local_directory(&dir).is_ok() {
+                let _ = open::that(dir);
+            }
+        });
     }
 
     fn ensure_chat_files_loaded(&mut self) {
@@ -464,8 +503,9 @@ impl UploaderApp {
     /// Runs the cross-chat file search immediately (Enter in the search box)
     /// rather than waiting for the typing debounce.
     fn search_now(&mut self) {
-        let query = self.search.trim().to_string();
+        let query = uploader_engine::clean_display_text(&self.search);
         self.global_search_sent = query.clone();
+        self.global_search_dispatched = true;
         self.global_search_at = Instant::now();
         if query.chars().count() < 2 {
             self.send(EngineCommand::SearchAllFiles {
@@ -485,19 +525,22 @@ impl UploaderApp {
     /// Telegram bills a global search per media filter, so the box is debounced
     /// and only fires once typing pauses.
     fn sync_global_file_search(&mut self, ctx: &egui::Context) {
-        let query = self.search.trim().to_string();
+        let query = uploader_engine::clean_display_text(&self.search);
         if query != self.global_search_sent {
             self.global_search_sent = query.clone();
             self.global_search_at = Instant::now();
             if query.chars().count() < 2 {
+                self.global_search_dispatched = true;
                 self.send(EngineCommand::SearchAllFiles {
                     query: String::new(),
                     filter: ChatFileFilter::All,
                 });
+            } else {
+                self.global_search_dispatched = false;
             }
             return;
         }
-        if query.chars().count() < 2 || query == self.snapshot.global_files_query {
+        if self.global_search_dispatched || query.chars().count() < 2 {
             return;
         }
         let debounce = Duration::from_millis(400);
@@ -508,6 +551,7 @@ impl UploaderApp {
             ctx.request_repaint_after(debounce - elapsed);
             return;
         }
+        self.global_search_dispatched = true;
         self.send(EngineCommand::SearchAllFiles {
             query,
             filter: ChatFileFilter::All,
@@ -518,6 +562,15 @@ impl UploaderApp {
     /// Opens a file found by the cross-chat search: select its chat and ask for
     /// that chat's files with the same query.
     fn open_global_file(&mut self, item: &RemoteFileSummary) {
+        if self.snapshot.queue_running || self.snapshot.active_count() > 0 {
+            self.toast = Some(ToastState {
+                text: "Pause uploads before switching destinations".into(),
+                kind: ToastKind::Error,
+                until: Instant::now() + Duration::from_secs(4),
+                dismissing_at: None,
+            });
+            return;
+        }
         let query = self.snapshot.global_files_query.clone();
         self.send(EngineCommand::SelectTarget {
             chat_id: item.chat_id,
@@ -525,8 +578,9 @@ impl UploaderApp {
         self.workspace_tab = WorkspaceTab::ChatFiles;
         self.last_workspace_tab = WorkspaceTab::ChatFiles;
         self.tab_switched_at = Instant::now();
+        self.file_filter = ChatFileFilter::All;
         self.file_search = query.clone();
-        self.last_loaded_files_key = None;
+        self.last_loaded_files_key = Some((item.chat_id, None));
         self.send(EngineCommand::LoadChatFiles {
             chat_id: item.chat_id,
             topic_id: None,
@@ -622,7 +676,7 @@ impl eframe::App for UploaderApp {
         if self.last_sync.elapsed() > Duration::from_millis(120)
             || self.dirty.swap(false, Ordering::Relaxed)
         {
-            self.sync();
+            self.sync(&ctx);
             self.last_sync = Instant::now();
         }
 
@@ -958,8 +1012,9 @@ impl UploaderApp {
                         ui.add_space(12.0);
                         widgets::field_label(ui, p, "API hash");
                         ui.add_space(4.0);
-                        let hash_response = widgets::text_field(
+                        let hash_response = widgets::text_field_id(
                             ui,
+                            Id::unique("login-api-hash"),
                             &mut self.api_hash_input,
                             "32-character hex hash",
                             true,
@@ -985,7 +1040,7 @@ impl UploaderApp {
                             || (hash_response.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
-                            self.submit_credentials();
+                            self.submit_credentials(&ui.ctx().clone());
                         }
                         if self.show_credentials && self.snapshot.api_hash_set {
                             ui.add_space(8.0);
@@ -1062,6 +1117,7 @@ impl UploaderApp {
                             let response = ui.add_sized(
                                 [ui.available_width() - 38.0, 38.0],
                                 TextEdit::singleline(&mut self.password_input)
+                                    .id(Id::unique("login-2fa-password"))
                                     .hint_text("Your two-step verification password")
                                     .password(!self.show_password)
                                     .font(TextStyle::Body)
@@ -1080,12 +1136,12 @@ impl UploaderApp {
                             if response.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
-                                self.submit_password();
+                                self.submit_password(&ui.ctx().clone());
                             }
                         });
                         ui.add_space(16.0);
                         if widgets::wide_primary_button(ui, p, "Sign in", true).clicked() {
-                            self.submit_password();
+                            self.submit_password(&ui.ctx().clone());
                         }
                         ui.add_space(10.0);
                         if widgets::ghost_button(ui, p, "Use a different account").clicked() {
@@ -1109,7 +1165,7 @@ impl UploaderApp {
             });
     }
 
-    fn submit_credentials(&mut self) {
+    fn submit_credentials(&mut self, ctx: &egui::Context) {
         let Ok(api_id) = self.api_id_input.trim().parse::<i32>() else {
             self.form_error = Some("API ID must be a number.".into());
             return;
@@ -1129,6 +1185,8 @@ impl UploaderApp {
         }
         self.form_error = None;
         self.show_credentials = false;
+        self.api_hash_input.clear();
+        clear_text_edit_state(ctx, Id::unique("login-api-hash"));
         self.send(EngineCommand::ConfigureApi {
             api_id,
             api_hash: hash,
@@ -1136,7 +1194,12 @@ impl UploaderApp {
     }
 
     fn submit_phone(&mut self) {
-        let phone = self.phone_input.trim().replace(' ', "");
+        let phone: String = self
+            .phone_input
+            .trim()
+            .chars()
+            .filter(|ch| !matches!(ch, ' ' | '-' | '(' | ')'))
+            .collect();
         if !(8..=32).contains(&phone.len()) || !phone.starts_with('+') {
             self.form_error =
                 Some("Enter your phone number with a country code, e.g. +15550101234.".into());
@@ -1170,13 +1233,14 @@ impl UploaderApp {
         self.send(EngineCommand::SubmitLoginCode { code });
     }
 
-    fn submit_password(&mut self) {
+    fn submit_password(&mut self, ctx: &egui::Context) {
         if self.password_input.is_empty() || self.password_input.len() > 1024 {
             self.form_error = Some("Enter your two-step verification password.".into());
             return;
         }
         self.form_error = None;
         let password = std::mem::take(&mut self.password_input);
+        clear_text_edit_state(ctx, Id::unique("login-2fa-password"));
         self.send(EngineCommand::SubmitTwoFactorPassword { password });
     }
 
@@ -2088,8 +2152,14 @@ impl UploaderApp {
         for (item_id, action) in actions {
             match action {
                 RowAction::Pause => self.send(EngineCommand::PauseItem { item_id }),
-                RowAction::Resume => self.send(EngineCommand::ResumeItem { item_id }),
-                RowAction::Retry => self.send(EngineCommand::RetryItem { item_id }),
+                RowAction::Resume => {
+                    self.flush_pending_caption();
+                    self.send(EngineCommand::ResumeItem { item_id });
+                }
+                RowAction::Retry => {
+                    self.flush_pending_caption();
+                    self.send(EngineCommand::RetryItem { item_id });
+                }
                 RowAction::Remove => self.send(EngineCommand::RemoveItem { item_id }),
                 RowAction::Up => self.send(EngineCommand::MoveItem { item_id, delta: -1 }),
                 RowAction::Down => self.send(EngineCommand::MoveItem { item_id, delta: 1 }),
@@ -2097,7 +2167,7 @@ impl UploaderApp {
                     if let Some(item) = self.snapshot.queue.iter().find(|item| item.id == item_id)
                         && let Some(parent) = item.path.parent()
                     {
-                        let _ = open::that(parent);
+                        open_safe_directory(parent.to_path_buf());
                     }
                 }
                 RowAction::EditCaption => {
@@ -2350,7 +2420,7 @@ impl UploaderApp {
         if let Some(path) = reveal_path
             && let Some(parent) = path.parent()
         {
-            let _ = open::that(parent);
+            open_safe_directory(parent.to_path_buf());
         }
         if load_more {
             self.send(EngineCommand::LoadChatFiles {
@@ -2510,7 +2580,7 @@ impl UploaderApp {
                 }
                 DownloadRowAction::Reveal => {
                     if let Some(parent) = path.parent() {
-                        let _ = open::that(parent);
+                        open_safe_directory(parent.to_path_buf());
                     }
                 }
             }
@@ -2718,6 +2788,7 @@ impl UploaderApp {
                             let response =
                                 widgets::primary_button(ui, p, label, Some(icon), enabled);
                             if response.clicked() {
+                                self.flush_pending_caption();
                                 self.send(EngineCommand::StartQueue);
                             }
                             if offline {
@@ -3312,6 +3383,9 @@ impl UploaderApp {
                             widgets::caption_field(ui, &mut self.caption_draft, 84.0);
                         if caption_response.changed() {
                             self.caption_dirty_at = Some(Instant::now());
+                        }
+                        if caption_response.lost_focus() {
+                            self.flush_pending_caption();
                         }
                         ui.horizontal(|ui| {
                             ui.label(
@@ -4962,6 +5036,18 @@ fn kind_color(kind: uploader_engine::MediaKind, p: &Palette) -> Color32 {
         MediaKind::Audio => p.success,
         MediaKind::Document => p.muted,
     }
+}
+
+fn clear_text_edit_state(ctx: &egui::Context, id: Id) {
+    egui::text_edit::TextEditState::default().store(ctx, id);
+}
+
+fn open_safe_directory(path: PathBuf) {
+    std::thread::spawn(move || {
+        if uploader_engine::is_safe_local_directory(&path) {
+            let _ = open::that(path);
+        }
+    });
 }
 
 fn status_color(status: ItemStatus, p: &Palette) -> Color32 {

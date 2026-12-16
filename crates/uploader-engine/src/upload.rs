@@ -14,11 +14,11 @@ use grammers_client::message::InputMessage;
 use grammers_client::{Client, InvocationError};
 use grammers_session::types::PeerRef;
 use parking_lot::{Mutex, RwLock};
-use tokio::io::{AsyncRead, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncSeekExt, BufReader, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use uploader_media::MediaKind;
+use uploader_media::{MediaKind, VideoMetadata};
 
 use crate::Notifier;
 use crate::types::{
@@ -36,10 +36,16 @@ pub struct Target {
 struct UploadJob {
     id: u64,
     path: PathBuf,
+    canonical_path: Option<PathBuf>,
     file_name: String,
     size: u64,
+    mime: String,
     kind: MediaKind,
     mode: UploadMode,
+    image_format: ImageFormat,
+    video_format: VideoFormat,
+    audio_format: AudioFormat,
+    silent: bool,
     caption: String,
     parse_mode: ParseMode,
 }
@@ -182,10 +188,16 @@ impl QueueController {
             UploadJob {
                 id: item.id,
                 path: item.path.clone(),
+                canonical_path: item.canonical_path.clone(),
                 file_name: item.file_name.clone(),
                 size: item.size,
+                mime: item.mime.clone(),
                 kind: item.kind,
                 mode: item.mode,
+                image_format: settings.image_format,
+                video_format: settings.video_format,
+                audio_format: settings.audio_format,
+                silent: settings.silent,
                 caption: if item.caption.is_empty() {
                     settings.caption.clone()
                 } else {
@@ -241,7 +253,15 @@ async fn run_upload(context: WorkerContext, job: UploadJob) {
 }
 
 async fn upload_one(context: &WorkerContext, job: &UploadJob) {
-    let Some(mut file) = open_file(&context.state, job.id, &job.path, job.size).await else {
+    let Some(mut file) = open_file(
+        &context.state,
+        job.id,
+        &job.path,
+        job.canonical_path.as_deref(),
+        job.size,
+    )
+    .await
+    else {
         return;
     };
     let Ok(upload_size) = usize::try_from(job.size) else {
@@ -252,6 +272,39 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
         );
         return;
     };
+
+    // Inspect video metadata from the already-verified file handle before streaming,
+    // then rewind the shared OS handle offset back to 0. This avoids reopening
+    // `job.path` after the upload completes (TOCTOU).
+    let video_meta = if job.mode == UploadMode::Auto
+        && job.kind == MediaKind::Video
+        && matches!(
+            job.video_format,
+            VideoFormat::Video | VideoFormat::RoundNote
+        ) {
+        let meta = match file.try_clone().await {
+            Ok(clone) => {
+                let std_file = clone.into_std().await;
+                let path_hint = job.path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut std_file = std_file;
+                    uploader_media::inspect_video_file(&mut std_file, &path_hint).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            Err(_) => None,
+        };
+        if let Err(error) = file.seek(io::SeekFrom::Start(0)).await {
+            mark_failed(&context.state, job.id, format!("Cannot read file: {error}"));
+            return;
+        }
+        meta
+    } else {
+        None
+    };
+
     let mut reader = ProgressReader {
         inner: BufReader::with_capacity(256 * 1024, &mut file),
         counter: Arc::clone(&context.counter),
@@ -260,11 +313,17 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
         read_total: 0,
     };
 
-    let uploaded = match context
-        .client
-        .upload_stream(&mut reader, upload_size, job.file_name.clone())
-        .await
-    {
+    let upload_result = tokio::select! {
+        biased;
+        _ = context.token.cancelled() => {
+            return;
+        }
+        res = context
+            .client
+            .upload_stream(&mut reader, upload_size, job.file_name.clone()) => res,
+    };
+
+    let uploaded = match upload_result {
         Ok(uploaded) => uploaded,
         Err(error) => {
             if context.token.is_cancelled()
@@ -307,17 +366,18 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
     }
     context.notifier.notify();
 
-    let message = compose_message(context, job, uploaded).await;
+    let message = compose_message(job, uploaded, video_meta, context.target.topic);
     if context.token.is_cancelled() || !context.state.read().auth.is_authenticated() {
         return;
     }
 
-    match context
-        .client
-        .send_message(context.target.peer, message)
-        .await
+    match tokio::time::timeout(
+        Duration::from_secs(60),
+        context.client.send_message(context.target.peer, message),
+    )
+    .await
     {
-        Ok(message) => {
+        Ok(Ok(message)) => {
             let message_id = message.id();
             set_item(&context.state, job.id, |item| {
                 item.status = ItemStatus::Completed;
@@ -328,7 +388,7 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
                 item.retry_at = None;
             });
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             if context.token.is_cancelled()
                 || matches!(
                     status(&context.state, job.id),
@@ -354,6 +414,22 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
                 );
             }
         }
+        Err(_) => {
+            if context.token.is_cancelled()
+                || matches!(
+                    status(&context.state, job.id),
+                    Some(ItemStatus::Paused | ItemStatus::Waiting) | None
+                )
+            {
+                return;
+            }
+            mark_network_wait(
+                &context.state,
+                &context.notifier,
+                &context.cancel_tokens,
+                job.id,
+            );
+        }
     };
     context.notifier.notify();
 }
@@ -362,8 +438,26 @@ async fn open_file(
     state: &Arc<RwLock<EngineSnapshot>>,
     id: u64,
     path: &std::path::Path,
+    expected_canonical: Option<&std::path::Path>,
     expected_size: u64,
 ) -> Option<tokio::fs::File> {
+    if !crate::path_safety::is_safe_local_path(path) {
+        mark_failed(state, id, "File path is invalid or unsupported".into());
+        return None;
+    }
+    if expected_canonical.is_none()
+        && let Err(error) = crate::path_safety::ensure_existing_no_reparse_path(path)
+    {
+        mark_failed(state, id, format!("File is not accessible safely: {error}"));
+        return None;
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(parent_meta) = tokio::fs::symlink_metadata(parent).await
+        && parent_meta.file_type().is_symlink()
+    {
+        mark_failed(state, id, "Parent folder cannot be a symbolic link".into());
+        return None;
+    }
     // Probe the final component without following a reparse point. This rejects
     // a symlink/junction swapped in after the queue was built, while the actual
     // read still uses a normal handle so OneDrive placeholders can hydrate.
@@ -455,7 +549,20 @@ async fn open_file(
             return None;
         }
     }
-    // Catch a link that replaced the path while the probe handle was open.
+    // Catch an intermediate directory junction or final link swapped in after queueing.
+    if let Some(expected) = expected_canonical {
+        match tokio::fs::canonicalize(path).await {
+            Ok(actual) if actual == expected => {}
+            _ => {
+                mark_failed(
+                    state,
+                    id,
+                    "File path changed since it was added to the queue".into(),
+                );
+                return None;
+            }
+        }
+    }
     if let Ok(path_metadata) = tokio::fs::symlink_metadata(path).await
         && (path_metadata.file_type().is_symlink() || !path_metadata.is_file())
     {
@@ -465,10 +572,11 @@ async fn open_file(
     Some(file)
 }
 
-async fn compose_message(
-    context: &WorkerContext,
+fn compose_message(
     job: &UploadJob,
     uploaded: Uploaded,
+    video_meta: Option<VideoMetadata>,
+    target_topic: Option<i32>,
 ) -> InputMessage {
     let mut message = InputMessage::new();
     if !job.caption.is_empty() {
@@ -479,26 +587,23 @@ async fn compose_message(
         };
     }
 
-    let settings = context.state.read().settings.clone();
     message = match job.mode {
         UploadMode::Document => message.file(uploaded),
         UploadMode::Auto => match job.kind {
-            MediaKind::Image => match settings.image_format {
-                ImageFormat::Photo if job.size <= 10 * 1024 * 1024 => message.photo(uploaded),
+            MediaKind::Image => match job.image_format {
+                ImageFormat::Photo
+                    if job.size <= 10 * 1024 * 1024
+                        && uploader_media::is_telegram_photo_mime(&job.mime) =>
+                {
+                    message.photo(uploaded)
+                }
                 ImageFormat::Photo | ImageFormat::Document => message.file(uploaded),
             },
-            MediaKind::Video => match settings.video_format {
+            MediaKind::Video => match job.video_format {
                 VideoFormat::Document => message.file(uploaded),
                 VideoFormat::Video | VideoFormat::RoundNote => {
-                    let path = job.path.clone();
-                    let video =
-                        tokio::task::spawn_blocking(move || uploader_media::inspect(path).ok())
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|metadata| metadata.video);
-                    let round_message = settings.video_format == VideoFormat::RoundNote;
-                    match video {
+                    let round_message = job.video_format == VideoFormat::RoundNote;
+                    match video_meta {
                         Some(video) => message.document(uploaded).attribute(Attribute::Video {
                             round_message,
                             supports_streaming: true,
@@ -512,7 +617,7 @@ async fn compose_message(
                     }
                 }
             },
-            MediaKind::Audio => match settings.audio_format {
+            MediaKind::Audio => match job.audio_format {
                 AudioFormat::Document => message.file(uploaded),
                 AudioFormat::Audio => message.document(uploaded).attribute(Attribute::Audio {
                     duration: Duration::ZERO,
@@ -528,8 +633,8 @@ async fn compose_message(
         },
     };
 
-    message = message.silent(settings.silent);
-    message.reply_to(context.target.topic.filter(|topic| *topic > 1))
+    message = message.silent(job.silent);
+    message.reply_to(target_topic.filter(|topic| *topic > 1))
 }
 
 fn status(state: &Arc<RwLock<EngineSnapshot>>, id: u64) -> Option<ItemStatus> {
@@ -699,9 +804,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
                 "upload paused by user",
             )));
         }
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buffer.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buffer) {
             Poll::Ready(Ok(())) => {
-                let read = buffer.filled().len();
+                let read = buffer.filled().len().saturating_sub(before);
                 if read == 0 && this.read_total < this.expected_size {
                     // A one-part upload treats EOF as a valid short last part.
                     // Reject a file that shrank after it was opened instead of
@@ -712,7 +821,15 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
                     )));
                 }
                 if read > 0 {
-                    this.read_total = this.read_total.saturating_add(read as u64);
+                    let next_total = this.read_total.saturating_add(read as u64);
+                    if next_total > this.expected_size {
+                        buffer.set_filled(before);
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "file grew after it was queued",
+                        )));
+                    }
+                    this.read_total = next_total;
                     this.counter.fetch_add(read as u64, Ordering::Relaxed);
                 }
                 Poll::Ready(Ok(()))
@@ -864,5 +981,61 @@ mod tests {
         assert_eq!(opened_identity, reopened_identity);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_reader_counts_only_new_bytes_and_guards_size() {
+        use tokio::io::AsyncReadExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let counter = Arc::new(AtomicU64::new(0));
+            let cancel = CancellationToken::new();
+            let payload = b"hello";
+            let mut reader = ProgressReader {
+                inner: std::io::Cursor::new(&payload[..]),
+                counter: Arc::clone(&counter),
+                cancel,
+                expected_size: 5,
+                read_total: 0,
+            };
+
+            // Pre-fill a buffer before calling poll_read; ProgressReader must
+            // only count newly appended bytes, not the pre-existing prefix.
+            let mut raw = [b'X', b'X', 0, 0, 0, 0, 0];
+            let mut read_buf = ReadBuf::new(&mut raw);
+            read_buf.set_filled(2);
+            std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read(cx, &mut read_buf))
+                .await
+                .unwrap();
+            assert_eq!(counter.load(Ordering::Relaxed), 5);
+            assert_eq!(read_buf.filled(), b"XXhello");
+
+            // Shrunk stream must return UnexpectedEof.
+            let mut short_reader = ProgressReader {
+                inner: std::io::Cursor::new(b"hi"),
+                counter: Arc::new(AtomicU64::new(0)),
+                cancel: CancellationToken::new(),
+                expected_size: 10,
+                read_total: 0,
+            };
+            let mut sink = Vec::new();
+            let err = short_reader.read_to_end(&mut sink).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+            // Grown stream must return InvalidData.
+            let mut grown_reader = ProgressReader {
+                inner: std::io::Cursor::new(b"too_long"),
+                counter: Arc::new(AtomicU64::new(0)),
+                cancel: CancellationToken::new(),
+                expected_size: 3,
+                read_total: 0,
+            };
+            let mut sink2 = Vec::new();
+            let err = grown_reader.read_to_end(&mut sink2).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        });
     }
 }
