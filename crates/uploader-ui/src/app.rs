@@ -18,7 +18,7 @@ use uploader_engine::{
     format_bytes, format_eta, format_speed, read_json, write_json_atomic,
 };
 
-use crate::glass::{GlassBackdrop, GlassLayout};
+use crate::glass::{GlassBackdrop, LoginLayout};
 use crate::icons::{self, Icon};
 use crate::motion::{self, Curve};
 use crate::reveal::ThemeReveal;
@@ -28,6 +28,8 @@ use crate::widgets;
 const MAX_CAPTION: usize = 1024;
 /// Width reserved for the upload-settings drawer.
 const INSPECTOR_WIDTH: f32 = 320.0;
+/// Horizontal padding shared by the sidebar and inspector panes.
+const WORKSPACE_PADDING_X: i8 = 20;
 /// The workspace column never gets narrower than this; side panels yield first.
 const MIN_CENTER_WIDTH: f32 = 420.0;
 
@@ -80,7 +82,8 @@ pub struct UploaderApp {
     last_theme_t: f32,
 
     glass: GlassBackdrop,
-    glass_layout: GlassLayout,
+    login_layout: LoginLayout,
+    workspace_seams: Vec<f32>,
 
     api_id_input: String,
     api_hash_input: String,
@@ -191,7 +194,8 @@ impl UploaderApp {
             palette: *theme.palette(),
             last_theme_t: if theme == ThemeMode::Light { 1.0 } else { 0.0 },
             glass: GlassBackdrop::new(cc),
-            glass_layout: GlassLayout::default(),
+            login_layout: LoginLayout::default(),
+            workspace_seams: Vec::new(),
             api_id_input,
             api_hash_input: String::new(),
             phone_input: String::new(),
@@ -278,6 +282,7 @@ impl UploaderApp {
                 self.api_id_input = next.api_id.to_string();
             }
             if !next.auth.is_authenticated() || account_changed {
+                self.workspace_seams.clear();
                 self.caption_draft = if next.auth.is_authenticated() {
                     next.settings.caption.clone()
                 } else {
@@ -701,8 +706,9 @@ impl eframe::App for UploaderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Reserve a paint slot below every panel before the interface is laid
-        // out. The slot is filled with this frame's backdrop after the panels
-        // have reported their rectangles.
+        // out. The slot is filled once the layout is known: the sign-in glass
+        // follows the card, while the signed-in workspace clears it to the flat
+        // canvas colour.
         let glass_slot = GlassBackdrop::reserve(&ctx);
         if self.last_sync.elapsed() > Duration::from_millis(120)
             || self.dirty.swap(false, Ordering::Relaxed)
@@ -728,16 +734,15 @@ impl eframe::App for UploaderApp {
             self.login(ui);
         }
 
-        // Painted only once the panels have been laid out, so every slab is
-        // placed with this frame's rects. Doing it first used last frame's
-        // rects, which made the glass lag behind (and detach from) the panels
-        // during window resizes. It targets the background layer, so it still
-        // sits underneath every panel and widget.
+        // Painted only once the panels have been laid out, so the sign-in glass
+        // uses this frame's card rectangle and the workspace canvas fills the
+        // current window. It targets the background layer, so it still sits
+        // underneath every panel and widget.
         self.glass.paint(
             &ctx,
             glass_theme,
             glass_authenticated,
-            &self.glass_layout,
+            &self.login_layout,
             glass_slot,
         );
 
@@ -814,7 +819,7 @@ impl UploaderApp {
                                         );
                                     });
                                 });
-                            self.glass_layout.login_card = Some(card_frame.response.rect);
+                            self.login_layout.card = Some(card_frame.response.rect);
                             theme::paint_top_specular(
                                 ui.painter(),
                                 card_frame.response.rect,
@@ -1652,6 +1657,13 @@ enum RowAction {
     EditCaption,
 }
 
+/// Signed-in panes share one opaque canvas. Leave no inset, stroke or shadow between them.
+fn workspace_frame(p: &Palette, horizontal_padding: i8) -> Frame {
+    Frame::new()
+        .fill(p.bg)
+        .inner_margin(Margin::symmetric(horizontal_padding, 16))
+}
+
 impl UploaderApp {
     fn workspace(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
@@ -1700,13 +1712,13 @@ impl UploaderApp {
         let sidebar_max = (available_w - reserved - MIN_CENTER_WIDTH).clamp(240.0, 520.0);
 
         self.sync_global_file_search(ui.ctx());
+        self.workspace_seams.clear();
         self.sidebar(ui, &p, sidebar_max);
         if show_inspector {
             self.inspector(ui, &p);
-        } else {
-            self.glass_layout.inspector = None;
         }
         self.center(ui, &p);
+        widgets::workspace_rails(ui.painter(), &p, &self.workspace_seams, ui.max_rect());
     }
 
     fn sidebar_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1800,16 +1812,14 @@ impl UploaderApp {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, p: &Palette, max_width: f32) {
-        let frame = Frame::new()
-            .fill(Color32::TRANSPARENT)
-            .inner_margin(Margin::symmetric(14, 14));
         let mut open = self.sidebar_open;
         let panel_resp = egui::Panel::left("destinations")
             .resizable(true)
             .default_size(322.0)
             .min_size(240.0)
             .max_size(max_width)
-            .frame(frame)
+            .show_separator_line(false)
+            .frame(workspace_frame(p, WORKSPACE_PADDING_X))
             .show_collapsible(ui, &mut open, |ui| {
                 self.sidebar_header(ui, p);
 
@@ -2091,17 +2101,14 @@ impl UploaderApp {
         if let Some(resp) = panel_resp.as_ref() {
             self.sidebar_width = resp.response.rect.width();
         }
-        self.glass_layout.sidebar = panel_resp.as_ref().map(|r| r.response.rect);
+        if let Some(response) = panel_resp {
+            self.workspace_seams.push(response.response.rect.right());
+        }
     }
 
     fn center(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let frame = Frame::new().inner_margin(Margin {
-            left: 24,
-            right: 24,
-            top: 16,
-            bottom: 12,
-        });
-        let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        let frame = workspace_frame(p, 24);
+        let _ = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let destination = self.snapshot.selected_chat().cloned();
 
             // Header row: Full destination name + subtitle, followed immediately
@@ -2129,8 +2136,7 @@ impl UploaderApp {
                     None => "Select a group or channel on the left to begin".to_string(),
                 };
                 ui.horizontal_top(|ui| {
-                    // Liquid-glass control for the destination sidebar.
-                    if widgets::glass_icon_button(
+                    if widgets::icon_button_sized(
                         ui,
                         p,
                         Icon::Sidebar,
@@ -2139,7 +2145,8 @@ impl UploaderApp {
                         } else {
                             "Expand destinations  (Ctrl+B)"
                         },
-                        32.0,
+                        30.0,
+                        p.muted,
                     )
                     .clicked()
                     {
@@ -2216,7 +2223,6 @@ impl UploaderApp {
                 WorkspaceTab::Downloads => self.downloads_tab(ui, p, destination.as_ref()),
             }
         });
-        self.glass_layout.center = Some(panel.response.rect);
     }
 
     fn upload_tab(&mut self, ui: &mut egui::Ui, p: &Palette, destination: Option<&ChatSummary>) {
@@ -3066,17 +3072,14 @@ impl UploaderApp {
             Curve::Drawer,
         );
         if drawer_t <= 0.01 {
-            self.glass_layout.inspector = None;
             return;
         }
         let target_w = INSPECTOR_WIDTH * drawer_t;
-        let frame = Frame::new()
-            .fill(Color32::TRANSPARENT)
-            .inner_margin(Margin::symmetric(15, 14));
         let panel_resp = egui::Panel::right("inspector")
             .exact_size(target_w)
             .resizable(false)
-            .frame(frame)
+            .show_separator_line(false)
+            .frame(workspace_frame(p, WORKSPACE_PADDING_X))
             .show(ui, |ui| {
                 ui.multiply_opacity(drawer_t.clamp(0.0, 1.0));
                 if target_w < 120.0 {
@@ -3086,7 +3089,7 @@ impl UploaderApp {
                     .id_salt("inspector-scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(288.0);
+                        ui.set_min_width(INSPECTOR_WIDTH - 2.0 * f32::from(WORKSPACE_PADDING_X));
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Upload settings")
@@ -3556,10 +3559,7 @@ impl UploaderApp {
                         ui.add_space(8.0);
                     });
             });
-        let r = panel_resp.response.rect;
-        self.glass_layout.inspector = Some(r);
-        ui.painter()
-            .line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, p.stroke));
+        self.workspace_seams.push(panel_resp.response.rect.left());
     }
 
     fn help_modal(&mut self, ctx: &egui::Context) {

@@ -19,88 +19,6 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tooltip: &str) -> Respo
     icon_button_sized(ui, p, icon, tooltip, 30.0, p.muted)
 }
 
-/// Round liquid-glass button: a translucent pane with a bright top rim and a
-/// soft accent glow on hover. Used for the sidebar collapse control so it reads
-/// as part of the same glass material as the panels behind it.
-pub fn glass_icon_button(
-    ui: &mut Ui,
-    p: &Palette,
-    icon: Icon,
-    tooltip: &str,
-    size: f32,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hover = motion::transition_bool(
-        ui.ctx(),
-        response.id.with("glass-hover"),
-        response.hovered(),
-        0.13,
-        Curve::EaseOutStrong,
-    );
-    let pressed = response.is_pointer_button_down_on();
-    let radius = CornerRadius::same((size * 0.34).round().clamp(1.0, 255.0) as u8);
-    let painter = ui.painter();
-
-    // Soft cast shadow so the pane floats above the backdrop.
-    painter.rect_filled(
-        rect.translate(vec2(0.0, 1.5)).expand(0.5),
-        radius,
-        motion::with_alpha(Color32::BLACK, if p.dark { 0.28 } else { 0.10 }),
-    );
-
-    // Frosted pane: mostly the backdrop, tinted toward the accent on hover.
-    let base = if p.dark {
-        motion::lerp_color(
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 18),
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 34),
-            hover * 0.85,
-        )
-    } else {
-        motion::lerp_color(
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 165),
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 225),
-            hover * 0.85,
-        )
-    };
-    let fill = if pressed {
-        motion::lerp_color(base, p.accent_soft, 0.55)
-    } else if hover > 0.01 {
-        motion::lerp_color(base, p.accent_soft, hover * 0.45)
-    } else {
-        base
-    };
-    painter.rect_filled(rect, radius, fill);
-
-    // Rim: brighter at the top, accent-tinted while hovered.
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(
-            1.0,
-            motion::lerp_color(p.stroke_strong, p.accent, hover * 0.7),
-        ),
-        StrokeKind::Inside,
-    );
-    theme::paint_top_specular(painter, rect, size * 0.34, p.highlight);
-
-    let tint = motion::lerp_color(p.muted, p.text, hover);
-    let icon_tint = if hover > 0.01 {
-        motion::lerp_color(tint, p.accent, hover * 0.45)
-    } else {
-        tint
-    };
-    icons::paint_centered(
-        painter,
-        rect.center(),
-        (size * 0.5).max(14.0),
-        icon,
-        icon_tint,
-        1.55,
-    );
-
-    response.on_hover_text(tooltip)
-}
-
 /// Lays out one line: `actions` on the right and a single-line label on the
 /// left that truncates instead of overlapping them.
 ///
@@ -631,6 +549,19 @@ pub fn section_label(ui: &mut Ui, p: &Palette, text: &str) {
             .font(theme::semibold(10.0))
             .color(p.faint),
     );
+}
+
+/// Thin vertical seams between the workspace panes, inset from the window edges.
+/// Painted last so that clipped scroll content never interrupts them, at the
+/// exact edges reported by the layout in the same frame.
+pub fn workspace_rails(painter: &egui::Painter, p: &Palette, seams: &[f32], bounds: egui::Rect) {
+    for &x in seams {
+        painter.vline(
+            x.round() + 0.5,
+            bounds.y_range().shrink(12.0),
+            Stroke::new(1.0, p.stroke),
+        );
+    }
 }
 
 pub fn divider(ui: &mut Ui, p: &Palette) {

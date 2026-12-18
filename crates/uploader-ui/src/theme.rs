@@ -63,16 +63,16 @@ pub struct Palette {
 
 pub const DARK: Palette = Palette {
     dark: true,
-    // GitHub Primer dark canvas with glass-friendly alpha surfaces.
+    // GitHub Primer dark canvas with flat, opaque surfaces.
     bg: Color32::from_rgb(0x24, 0x29, 0x2E),
-    panel: rgba(0x2B, 0x31, 0x37, 246),
-    card: rgba(0x2F, 0x36, 0x3D, 178),
-    card_hover: rgba(0x37, 0x3E, 0x47, 205),
-    card_active: rgba(0x3D, 0x44, 0x4D, 230),
-    input: rgba(0x1C, 0x21, 0x27, 205),
+    panel: Color32::from_rgb(0x2B, 0x31, 0x37),
+    card: Color32::from_rgb(0x2F, 0x36, 0x3D),
+    card_hover: Color32::from_rgb(0x37, 0x3E, 0x47),
+    card_active: Color32::from_rgb(0x3D, 0x44, 0x4D),
+    input: Color32::from_rgb(0x1C, 0x21, 0x27),
     stroke: Color32::from_rgb(0x30, 0x36, 0x3D),
     stroke_strong: Color32::from_rgb(0x44, 0x4C, 0x56),
-    highlight: rgba(0xFF, 0xFF, 0xFF, 30),
+    highlight: Color32::from_rgb(0x43, 0x4A, 0x53),
     text: Color32::from_rgb(0xE6, 0xED, 0xF3),
     muted: Color32::from_rgb(0x8B, 0x94, 0x9E),
     faint: Color32::from_rgb(0x6E, 0x76, 0x81),

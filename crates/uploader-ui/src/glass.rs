@@ -1,9 +1,7 @@
-//! Liquid-glass backdrop rendered by liquid-rust beneath the egui UI.
+//! Backdrop beneath the egui UI.
 //!
-//! The app itself stays egui: this module renders a GitHub-tinted wallpaper plus the
-//! frosted, refracting glass slabs behind the sidebar, the conversation pane, the
-//! inspector and the login card. The resulting texture is painted on egui's background
-//! layer, so every translucent surface in the UI sits on top of real liquid glass.
+//! The signed-in workspace uses a continuous, opaque canvas divided by thin lines,
+//! without floating slabs. The sign-in card still uses liquid-rust over a tinted wallpaper.
 #![forbid(unsafe_code)]
 
 use eframe::egui;
@@ -14,24 +12,16 @@ use liquid_rust::{
 
 use crate::theme::ThemeMode;
 
-/// Gap between a panel edge and its glass slab, in points. Gives each workspace
-/// pane subtle floating separation over the liquid-glass backdrop.
-const PANEL_INSET: f32 = 6.0;
-/// Corner radius of the workspace glass slabs, in points.
-const PANEL_RADIUS: f32 = 12.0;
 /// Corner radius of the login card's glass, matching the egui frame.
 const LOGIN_RADIUS: f32 = 18.0;
 /// Cap on the backdrop's pixel budget. The glass is soft and the wallpaper is smooth,
 /// so rendering below native resolution is invisible while keeping window resizes cheap.
 const MAX_BACKDROP_PIXELS: u64 = 2_200_000;
 
-/// Last laid-out rectangles of the main surfaces, in points.
+/// Last laid-out sign-in card, in points. Signed-in panes use a flat canvas, not glass.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GlassLayout {
-    pub sidebar: Option<egui::Rect>,
-    pub center: Option<egui::Rect>,
-    pub inspector: Option<egui::Rect>,
-    pub login_card: Option<egui::Rect>,
+pub struct LoginLayout {
+    pub card: Option<egui::Rect>,
 }
 
 /// Owns the optional wgpu backdrop. Does nothing when eframe runs without wgpu.
@@ -46,13 +36,7 @@ struct Inner {
     renderer: Renderer,
     scene: Scene,
 
-    sidebar: Option<liquid_rust::GlassId>,
-    center: Option<liquid_rust::GlassId>,
-    inspector: Option<liquid_rust::GlassId>,
     login: Option<liquid_rust::GlassId>,
-    sidebar_frame: Option<GlassRect>,
-    center_frame: Option<GlassRect>,
-    inspector_frame: Option<GlassRect>,
     login_frame: Option<GlassRect>,
 
     content: eframe::wgpu::Texture,
@@ -83,8 +67,8 @@ impl GlassBackdrop {
     /// The root UI (and therefore every panel and widget) is painted into the
     /// background layer. Painting the backdrop afterwards would put the opaque
     /// wallpaper on top of the whole interface, so a placeholder is reserved
-    /// before the panels are laid out and replaced with the finished glass
-    /// image once this frame's panel rectangles are known.
+    /// before the layout runs and replaced with either the sign-in glass image
+    /// or the flat workspace canvas once the frame's layout is known.
     pub fn reserve(ctx: &egui::Context) -> egui::layers::ShapeIdx {
         ctx.layer_painter(egui::LayerId::background())
             .add(egui::Shape::Noop)
@@ -95,13 +79,24 @@ impl GlassBackdrop {
         ctx: &egui::Context,
         theme: ThemeMode,
         authenticated: bool,
-        layout: &GlassLayout,
+        layout: &LoginLayout,
         slot: egui::layers::ShapeIdx,
     ) {
         let painter = ctx.layer_painter(egui::LayerId::background());
+        if authenticated {
+            // One continuous canvas across the workspace. Clear the slot so switching from
+            // sign-in also drops any slab previously rendered behind the card.
+            painter.set(
+                slot,
+                egui::Shape::rect_filled(
+                    ctx.content_rect(),
+                    egui::CornerRadius::ZERO,
+                    theme.palette().bg,
+                ),
+            );
+            return;
+        }
         let Some(rs) = self.render_state.clone() else {
-            // Fallback for non-wgpu backends: paint a flat GitHub canvas instead of
-            // leaving the transparent panels over an undefined background.
             painter.set(
                 slot,
                 egui::Shape::rect_filled(
@@ -148,7 +143,7 @@ impl GlassBackdrop {
             reduce_motion: true,
             adapt_to_content: false,
         };
-        let layout_changed = inner.sync_layout(layout, authenticated, screen);
+        let layout_changed = inner.sync_layout(layout, screen);
         inner.tick_and_render(ctx, layout_changed);
         painter.set(
             slot,
@@ -205,13 +200,7 @@ impl Inner {
             queue: rs.queue.clone(),
             renderer: Renderer::new(&rs.device, eframe::wgpu::TextureFormat::Rgba8UnormSrgb),
             scene,
-            sidebar: None,
-            center: None,
-            inspector: None,
             login: None,
-            sidebar_frame: None,
-            center_frame: None,
-            inspector_frame: None,
             login_frame: None,
             content,
             content_view,
@@ -287,71 +276,18 @@ impl Inner {
         self.content_changed = true;
     }
 
-    /// Reconciles the glass scene with this frame's panel rectangles.
-    ///
-    /// Returns `true` when any slab was added, removed or moved. The backdrop
-    /// texture only renders when this (or the theme/size) changes, so without
-    /// this signal a window resize would leave the old slab outlines painted
-    /// at the previous panel positions.
-    fn sync_layout(
-        &mut self,
-        layout: &GlassLayout,
-        authenticated: bool,
-        screen: egui::Rect,
-    ) -> bool {
-        // The rects come from the frame that just laid the panels out, so there is
-        // nothing to guess: a missing rect means the surface is not on screen
-        // (collapsed sidebar, closed inspector, login screen).
-        let sidebar = if authenticated { layout.sidebar } else { None };
-        let center = if authenticated { layout.center } else { None };
-        let inspector = if authenticated {
-            layout.inspector
-        } else {
-            None
-        };
-        let mut changed = false;
-        changed |= sync_slab(
-            &mut self.scene,
-            &mut self.sidebar,
-            &mut self.sidebar_frame,
-            sidebar,
-            PANEL_INSET,
-            PANEL_RADIUS,
-        );
-        changed |= sync_slab(
-            &mut self.scene,
-            &mut self.center,
-            &mut self.center_frame,
-            center,
-            PANEL_INSET,
-            PANEL_RADIUS,
-        );
-        changed |= sync_slab(
-            &mut self.scene,
-            &mut self.inspector,
-            &mut self.inspector_frame,
-            inspector,
-            PANEL_INSET,
-            PANEL_RADIUS,
-        );
-        let login = if authenticated {
-            None
-        } else {
-            Some(
-                layout
-                    .login_card
-                    .unwrap_or_else(|| default_login_card(screen)),
-            )
-        };
-        changed |= sync_slab(
+    /// Reconciles the sign-in card with this frame's layout. The workspace is never
+    /// represented in this scene, so resizing or collapsing its panes adds no slabs.
+    fn sync_layout(&mut self, layout: &LoginLayout, screen: egui::Rect) -> bool {
+        let login = Some(layout.card.unwrap_or_else(|| default_login_card(screen)));
+        sync_slab(
             &mut self.scene,
             &mut self.login,
             &mut self.login_frame,
             login,
             0.0,
             LOGIN_RADIUS,
-        );
-        changed
+        )
     }
 
     fn tick_and_render(&mut self, ctx: &egui::Context, layout_changed: bool) {
