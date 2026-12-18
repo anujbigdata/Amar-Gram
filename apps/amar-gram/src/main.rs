@@ -27,7 +27,11 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         Err(error) => {
-            tracing::warn!(%error, "could not acquire instance lock");
+            tracing::error!(%error, "could not acquire instance lock");
+            uploader_ui::show_startup_error_dialog(&format!(
+                "Could not lock the Amar Gram profile directory ({}):\n{error}",
+                paths.dir.display()
+            ));
             return Ok(());
         }
     };

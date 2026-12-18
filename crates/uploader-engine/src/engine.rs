@@ -310,9 +310,13 @@ impl Engine {
                     self.bootstrap().await;
                 } else {
                     let mut cancel_ids = Vec::new();
-                    {
+                    let is_online = {
                         let mut state = self.state.write();
-                        state.connection = "Offline".into();
+                        state.connection = if state.network_online {
+                            "Reconnecting".into()
+                        } else {
+                            "Offline".into()
+                        };
                         if state.auth.is_authenticated() {
                             state.queue_running = false;
                             state.auto_paused = true;
@@ -331,13 +335,23 @@ impl Engine {
                                 }
                             }
                         }
-                    }
+                        state.network_online
+                    };
                     for id in cancel_ids {
                         if let Some(token) = self.cancel_tokens.lock().get(&id) {
                             token.cancel();
                         }
                     }
                     self.notify();
+                    // If we are already online but rate-limited by the 5s cooldown,
+                    // schedule a delayed reconnect so we never stall waiting for a network flap.
+                    if is_online && self.config.is_complete() {
+                        let internal_tx = self.internal_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            let _ = internal_tx.send(InternalEvent::NetworkRestored);
+                        });
+                    }
                 }
             }
             InternalEvent::NetworkRestored => {
@@ -345,11 +359,12 @@ impl Engine {
                     return;
                 }
                 let auth = self.state.read().auth.clone();
-                if auth.is_authenticated()
-                    || matches!(
-                        auth,
-                        AuthState::AwaitingCode | AuthState::AwaitingPassword { .. }
-                    )
+                if self.client.is_some()
+                    && (auth.is_authenticated()
+                        || matches!(
+                            auth,
+                            AuthState::AwaitingCode | AuthState::AwaitingPassword { .. }
+                        ))
                 {
                     return;
                 }
@@ -357,6 +372,11 @@ impl Engine {
                     .last_reconnect_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
                 {
+                    let internal_tx = self.internal_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let _ = internal_tx.send(InternalEvent::NetworkRestored);
+                    });
                     return;
                 }
                 self.last_reconnect_at = Some(Instant::now());
@@ -469,8 +489,11 @@ impl Engine {
 
     async fn connect(&mut self) -> Result<(), String> {
         self.disconnect();
-        let session =
-            Arc::new(FileSession::open(&self.paths.session).map_err(|error| error.to_string())?);
+        let allow_plaintext = !self.paths.has_encrypted_state_excluding_session();
+        let session = Arc::new(
+            FileSession::open_with_policy(&self.paths.session, allow_plaintext)
+                .map_err(|error| error.to_string())?,
+        );
         let pool = SenderPool::new(Arc::clone(&session), self.config.api_id);
         let SenderPool {
             runner,
@@ -1591,14 +1614,17 @@ impl Engine {
             self.set_error("That chat is not available yet");
             return;
         }
-        let remote = self
-            .state
-            .read()
-            .chat_files
-            .iter()
-            .find(|f| f.chat_id == chat_id && f.message_id == message_id)
-            .cloned();
+        let remote = {
+            let state = self.state.read();
+            state
+                .chat_files
+                .iter()
+                .chain(state.global_files.iter())
+                .find(|f| f.chat_id == chat_id && f.message_id == message_id)
+                .cloned()
+        };
         let Some(remote) = remote else {
+            self.set_error("That file is no longer in the current file list. Refresh and try again.");
             return;
         };
 
@@ -3490,6 +3516,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: queue_path,
+            ui_prefs: dir.join("ui_prefs.json"),
         };
         let (items, next_id, owner, corrupt) = load_queue(&paths);
         assert!(items.is_empty());
@@ -3511,6 +3538,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            ui_prefs: dir.join("ui_prefs.json"),
             dir: dir.clone(),
         };
         let cfg = ApiConfig {
@@ -3559,6 +3587,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            ui_prefs: dir.join("ui_prefs.json"),
             dir: dir.clone(),
         };
         let saved = PersistedQueue {

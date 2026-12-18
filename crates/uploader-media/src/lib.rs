@@ -94,12 +94,16 @@ impl FileProbe {
 /// Sniff MIME type and size. Reads at most 8 KiB from disk.
 /// Rejects symbolic links and non-regular files.
 pub fn probe(path: impl AsRef<Path>) -> Result<FileProbe, MediaError> {
+    probe_with_file(path).map(|(probe, _)| probe)
+}
+
+fn probe_with_file(path: impl AsRef<Path>) -> Result<(FileProbe, File), MediaError> {
     let path = path.as_ref().to_path_buf();
-    let metadata = std::fs::symlink_metadata(&path).map_err(|source| MediaError::Io {
+    let link_meta = std::fs::symlink_metadata(&path).map_err(|source| MediaError::Io {
         path: path.clone(),
         source,
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
         return Err(MediaError::Io {
             path,
             source: std::io::Error::new(
@@ -108,19 +112,34 @@ pub fn probe(path: impl AsRef<Path>) -> Result<FileProbe, MediaError> {
             ),
         });
     }
-    let size = metadata.len();
+    let mut file = File::open(&path).map_err(|source| MediaError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let handle_meta = file.metadata().map_err(|source| MediaError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if !handle_meta.is_file() {
+        return Err(MediaError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "opened handle is not a regular file",
+            ),
+        });
+    }
+    let size = handle_meta.len();
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
 
     let mut header = [0u8; 8192];
-    let read = File::open(&path)
-        .and_then(|mut file| file.read(&mut header))
-        .map_err(|source| MediaError::Io {
-            path: path.clone(),
-            source,
-        })?;
+    let read = file.read(&mut header).map_err(|source| MediaError::Io {
+        path: path.clone(),
+        source,
+    })?;
 
     let sniffed = infer::get(&header[..read]).map(|kind| kind.mime_type().to_string());
     let guessed = mime_guess::from_path(&path)
@@ -135,13 +154,16 @@ pub fn probe(path: impl AsRef<Path>) -> Result<FileProbe, MediaError> {
         .unwrap_or_else(|| "application/octet-stream".into());
     let kind = classify_mime(&mime);
 
-    Ok(FileProbe {
-        path,
-        file_name,
-        size,
-        mime,
-        kind,
-    })
+    Ok((
+        FileProbe {
+            path,
+            file_name,
+            size,
+            mime,
+            kind,
+        },
+        file,
+    ))
 }
 
 /// True for raster image formats accepted by Telegram's photo upload endpoint.
@@ -155,14 +177,14 @@ pub fn is_telegram_photo_mime(mime: &str) -> bool {
 /// Thumbnails are capped at 320 px on the longest edge and at 200 KiB of JPEG
 /// output, matching Telegram's photo thumbnail guidance.
 pub fn inspect(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaError> {
-    let probe = probe(path)?;
+    let (probe, mut file) = probe_with_file(path)?;
     let mut image_size = None;
     let mut video = None;
     let mut thumbnail = None;
 
     match probe.kind {
         MediaKind::Image => {
-            let file = File::open(&probe.path).map_err(|source| MediaError::Io {
+            file.seek(SeekFrom::Start(0)).map_err(|source| MediaError::Io {
                 path: probe.path.clone(),
                 source,
             })?;
@@ -475,13 +497,12 @@ fn encode_thumbnail(source: &image::DynamicImage, longest_edge: u32, quality: u8
                 image::ExtendedColorType::Rgb8,
             )
             .is_ok()
-            && (buffer.len() <= 200 * 1024 || quality <= 40)
+            && buffer.len() <= 200 * 1024
         {
             return buffer;
         }
-        quality = quality.saturating_sub(10).max(40);
-        if quality == 40 {
-            // Last resort: halve the dimensions once.
+        if quality <= 40 {
+            // Last resort: halve the dimensions once after trying quality 40 at 320px.
             let small = resized.thumbnail(160, 160).to_rgb8();
             let mut buffer = Vec::new();
             let encoder = JpegEncoder::new_with_quality(&mut buffer, 60);
@@ -493,6 +514,7 @@ fn encode_thumbnail(source: &image::DynamicImage, longest_edge: u32, quality: u8
             );
             return buffer;
         }
+        quality = quality.saturating_sub(10).max(40);
     }
 }
 

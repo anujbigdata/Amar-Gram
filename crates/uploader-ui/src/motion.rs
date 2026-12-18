@@ -212,21 +212,20 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Smooth RGBA color interpolation.
+/// Smooth premultiplied RGBA color interpolation (avoids double-premultiplication).
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let r = lerp(a.r() as f32, b.r() as f32, t).round() as u8;
     let g = lerp(a.g() as f32, b.g() as f32, t).round() as u8;
     let bl = lerp(a.b() as f32, b.b() as f32, t).round() as u8;
     let al = lerp(a.a() as f32, b.a() as f32, t).round() as u8;
-    Color32::from_rgba_unmultiplied(r, g, bl, al)
+    Color32::from_rgba_premultiplied(r, g, bl, al)
 }
 
-/// Multiplies a color's alpha channel cleanly without distorting RGB channels.
+/// Scales a premultiplied color's opacity cleanly without double-premultiplying RGB.
 #[inline]
 pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
-    let a = (color.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8;
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+    color.gamma_multiply(alpha.clamp(0.0, 1.0))
 }
 
 /// Scales a rectangle around its center (used for `:active` 0.97 press feedback).

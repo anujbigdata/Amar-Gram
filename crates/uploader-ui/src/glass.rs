@@ -14,11 +14,11 @@ use liquid_rust::{
 
 use crate::theme::ThemeMode;
 
-/// Gap between a panel edge and its glass slab, in points. The workspace
-/// panels sit flush with the window edges; only the inner cards are rounded.
-const PANEL_INSET: f32 = 0.0;
+/// Gap between a panel edge and its glass slab, in points. Gives each workspace
+/// pane subtle floating separation over the liquid-glass backdrop.
+const PANEL_INSET: f32 = 6.0;
 /// Corner radius of the workspace glass slabs, in points.
-const PANEL_RADIUS: f32 = 0.0;
+const PANEL_RADIUS: f32 = 12.0;
 /// Corner radius of the login card's glass, matching the egui frame.
 const LOGIN_RADIUS: f32 = 18.0;
 /// Cap on the backdrop's pixel budget. The glass is soft and the wallpaper is smooth,

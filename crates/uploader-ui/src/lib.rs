@@ -27,6 +27,15 @@ pub fn show_already_running_dialog() {
         .show();
 }
 
+pub fn show_startup_error_dialog(message: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Amar Gram could not start")
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
 /// Launch the native window and drive the application until the user closes it.
 ///
 /// The engine handle must already be connected to a live Tokio runtime; the caller

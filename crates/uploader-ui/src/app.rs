@@ -14,8 +14,8 @@ use egui::{
 use uploader_engine::{
     AppPaths, AudioFormat, AuthState, ChatFileFilter, ChatKind, ChatSummary, DownloadItem,
     DownloadStatus, EngineCommand, EngineHandle, EngineSnapshot, ImageFormat, ItemStatus,
-    NewChatKind, ParseMode, RemoteFileSummary, UploadItem, UploadMode, VideoFormat, format_bytes,
-    format_eta, format_speed,
+    NewChatKind, ParseMode, RemoteFileSummary, UiPrefs, UploadItem, UploadMode, VideoFormat,
+    format_bytes, format_eta, format_speed, read_json, write_json_atomic,
 };
 
 use crate::glass::{GlassBackdrop, GlassLayout};
@@ -139,22 +139,32 @@ pub struct UploaderApp {
     last_auth: Option<AuthState>,
     last_account_id: Option<i64>,
     last_dir: Option<PathBuf>,
+    paths: AppPaths,
+    show_api_hash: bool,
 }
 
 /// Theme used for the first frame. `AMARGRAM_THEME` lets QA and the screenshot
 /// harness open directly in either palette without touching the real session.
-fn initial_theme() -> ThemeMode {
+fn initial_theme(prefs: &UiPrefs) -> ThemeMode {
     match std::env::var("AMARGRAM_THEME").ok().as_deref() {
         Some("light") => ThemeMode::Light,
         Some("dark") => ThemeMode::Dark,
-        _ => ThemeMode::Dark,
+        _ => {
+            if prefs.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        }
     }
 }
 
 impl UploaderApp {
     pub fn new(cc: &eframe::CreationContext<'_>, engine: EngineHandle) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        let theme = initial_theme();
+        let paths = AppPaths::discover();
+        let prefs = read_json::<UiPrefs>(&paths.ui_prefs).unwrap_or_default();
+        let theme = initial_theme(&prefs);
         theme::apply(&cc.egui_ctx, theme);
 
         let dirty = Arc::new(AtomicBool::new(true));
@@ -196,7 +206,7 @@ impl UploaderApp {
             global_search_sent: String::new(),
             global_search_dispatched: true,
             global_search_at: Instant::now(),
-            show_joined: false,
+            show_joined: prefs.show_joined,
             selected_folder: None,
             workspace_tab: WorkspaceTab::Upload,
             last_workspace_tab: WorkspaceTab::Upload,
@@ -204,9 +214,9 @@ impl UploaderApp {
             file_search: String::new(),
             file_filter: ChatFileFilter::All,
             last_loaded_files_key: None,
-            inspector_open: cc.egui_ctx.content_rect().width() >= 1220.0,
-            sidebar_open: true,
-            sidebar_width: 322.0,
+            inspector_open: prefs.inspector_open && cc.egui_ctx.content_rect().width() >= 1220.0,
+            sidebar_open: prefs.sidebar_open,
+            sidebar_width: prefs.sidebar_width.clamp(240.0, 520.0),
             help_open: false,
             confirm_logout: false,
             confirm_clear: false,
@@ -227,6 +237,8 @@ impl UploaderApp {
             last_auth: None,
             last_account_id: None,
             last_dir: None,
+            paths,
+            show_api_hash: false,
         };
         app.caption_draft = app.snapshot.settings.caption.clone();
         app.last_auth = Some(app.snapshot.auth.clone());
@@ -346,6 +358,26 @@ impl UploaderApp {
     fn toggle_theme(&mut self, ctx: &egui::Context, origin: egui::Pos2) {
         self.theme = self.theme.toggle();
         self.theme_reveal.begin(ctx, self.theme, origin);
+        self.save_prefs();
+    }
+
+    fn save_prefs(&self) {
+        let prefs = UiPrefs {
+            dark: self.theme == ThemeMode::Dark,
+            sidebar_open: self.sidebar_open,
+            sidebar_width: self.sidebar_width,
+            inspector_open: self.inspector_open,
+            show_joined: self.show_joined,
+        };
+        let _ = write_json_atomic(&self.paths.ui_prefs, &prefs);
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.help_open
+            || self.create_chat_open
+            || self.editing_caption.is_some()
+            || self.confirm_logout
+            || self.confirm_clear
     }
 
     fn send(&mut self, command: EngineCommand) {
@@ -467,8 +499,7 @@ impl UploaderApp {
     }
 
     fn open_data_folder(&mut self) {
-        let paths = AppPaths::discover();
-        open_safe_directory(paths.dir);
+        open_safe_directory(self.paths.dir.clone());
     }
 
     fn open_download_folder(&mut self) {
@@ -718,7 +749,17 @@ impl eframe::App for UploaderApp {
         self.drop_overlay(&ctx);
         self.theme_reveal.paint(&ctx);
 
-        ctx.request_repaint_after(Duration::from_millis(150));
+        // Avoid burning idle CPU/GPU with an unconditional 150ms poll loop.
+        // EngineHandle::set_repaint_callback wakes egui on engine events; only
+        // schedule timed repaints while timers, debounces, or transfers are active.
+        let needs_timer_tick = self.toast.is_some()
+            || self.caption_dirty_at.is_some()
+            || !self.global_search_dispatched
+            || (self.snapshot.queue_running && self.snapshot.active_count() > 0)
+            || self.snapshot.active_download_count() > 0;
+        if needs_timer_tick {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
     }
 }
 
@@ -1012,14 +1053,44 @@ impl UploaderApp {
                         ui.add_space(12.0);
                         widgets::field_label(ui, p, "API hash");
                         ui.add_space(4.0);
-                        let hash_response = widgets::text_field_id(
-                            ui,
-                            Id::unique("login-api-hash"),
-                            &mut self.api_hash_input,
-                            "32-character hex hash",
-                            true,
-                            38.0,
-                        );
+                        let hash_response = ui
+                            .horizontal(|ui| {
+                                let field_w = (ui.available_width() - 40.0).max(160.0);
+                                let resp = ui
+                                    .allocate_ui(vec2(field_w, 38.0), |ui| {
+                                        widgets::text_field_id(
+                                            ui,
+                                            Id::unique("login-api-hash"),
+                                            &mut self.api_hash_input,
+                                            "32-character hex hash",
+                                            !self.show_api_hash,
+                                            38.0,
+                                        )
+                                    })
+                                    .inner;
+                                if widgets::icon_button_toggle(
+                                    ui,
+                                    p,
+                                    if self.show_api_hash { Icon::EyeOff } else { Icon::Eye },
+                                    if self.show_api_hash {
+                                        "Hide API hash"
+                                    } else {
+                                        "Show API hash"
+                                    },
+                                    self.show_api_hash,
+                                )
+                                .clicked()
+                                {
+                                    self.show_api_hash = !self.show_api_hash;
+                                }
+                                resp
+                            })
+                            .inner;
+                        if id_response.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            hash_response.request_focus();
+                        }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1034,12 +1105,9 @@ impl UploaderApp {
                         ui.add_space(14.0);
                         let submit = widgets::wide_primary_button(ui, p, "Save and connect", true)
                             .clicked()
-                            || (id_response.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                        if submit
                             || (hash_response.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if submit {
                             self.submit_credentials(&ui.ctx().clone());
                         }
                         if self.show_credentials && self.snapshot.api_hash_set {
@@ -1321,7 +1389,10 @@ impl UploaderApp {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(17.0), Sense::hover());
                             icons::paint(ui.painter(), rect, icon, color, 1.75);
-                            ui.label(RichText::new(text).size(12.5).color(p.text));
+                            ui.add(
+                                egui::Label::new(RichText::new(text).size(12.5).color(p.text))
+                                    .wrap(),
+                            );
                             if widgets::icon_button_sized(ui, &p, Icon::X, "Dismiss", 20.0, p.faint)
                                 .clicked()
                             {
@@ -1582,11 +1653,32 @@ impl UploaderApp {
     fn workspace(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
 
-        if ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
-        {
-            self.sidebar_open = !self.sidebar_open;
+        if !self.any_modal_open() {
+            if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
+            {
+                self.sidebar_open = !self.sidebar_open;
+                self.save_prefs();
+            }
+            if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O))
+            {
+                self.pick_files(false);
+            }
+            if !ui.ctx().egui_wants_keyboard_input()
+                && !self.snapshot.queue.is_empty()
+                && ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+            {
+                if self.snapshot.queue_running {
+                    self.send(EngineCommand::PauseAll);
+                } else {
+                    self.send(EngineCommand::StartQueue);
+                }
+            }
         }
 
         // Keep a usable centre pane at every window size. The inspector steps
@@ -1670,6 +1762,13 @@ impl UploaderApp {
             .clicked()
             {
                 self.inspector_open = !self.inspector_open;
+                if self.inspector_open
+                    && ui.ctx().content_rect().width()
+                        < self.sidebar_width + INSPECTOR_WIDTH + MIN_CENTER_WIDTH
+                {
+                    self.sidebar_open = false;
+                }
+                self.save_prefs();
             }
             let theme_icon = match self.theme {
                 ThemeMode::Dark => Icon::Sun,
@@ -1775,6 +1874,7 @@ impl UploaderApp {
                         let toggle_resp = joined_toggle_pill(ui, p, self.show_joined);
                         if toggle_resp.clicked() {
                             self.show_joined = !self.show_joined;
+                            self.save_prefs();
                         }
                         toggle_resp.on_hover_text(if self.show_joined {
                             "Showing joined groups & channels — click to show only yours"
@@ -2865,26 +2965,37 @@ impl UploaderApp {
                         .color(p.muted),
                     );
                     ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        let total = 266.0;
-                        ui.add_space((ui.available_width() - total).max(0.0) / 2.0);
-                        if widgets::primary_button(ui, p, "Add files", Some(Icon::Plus), true)
-                            .clicked()
-                        {
-                            self.pick_files(false);
-                        }
-                        if widgets::secondary_button(
-                            ui,
-                            p,
-                            "Add a folder",
-                            Some(Icon::Folder),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.pick_files(true);
-                        }
-                    });
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 34.0),
+                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if widgets::primary_button(
+                                    ui,
+                                    p,
+                                    "Add files",
+                                    Some(Icon::Plus),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.pick_files(false);
+                                }
+                                if widgets::secondary_button(
+                                    ui,
+                                    p,
+                                    "Add a folder",
+                                    Some(Icon::Folder),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.pick_files(true);
+                                }
+                            });
+                        },
+                    );
                     ui.add_space(14.0);
                     ui.label(
                         RichText::new("PDF · ZIP · MP4 · Any format up to 4 GB")
@@ -3455,7 +3566,7 @@ impl UploaderApp {
             return;
         }
         let p = self.palette;
-        let paths = AppPaths::discover();
+        let paths = self.paths.clone();
         let mut close = false;
         show_animated_modal(ctx, Id::unique("help-modal"), anim_id, &p, 480.0, |ui| {
             ui.horizontal(|ui| {
@@ -4379,8 +4490,14 @@ fn remote_file_row(
                             {
                                 action = RemoteFileAction::Download;
                             }
-                            if widgets::secondary_button(ui, p, "Open", Some(Icon::Folder), true)
-                                .clicked()
+                            if widgets::secondary_button(
+                                ui,
+                                p,
+                                "Show in Explorer",
+                                Some(Icon::Folder),
+                                true,
+                            )
+                            .clicked()
                             {
                                 action = RemoteFileAction::Reveal(dl.dest_path.clone());
                             }
@@ -4581,7 +4698,7 @@ fn download_row(
                                 ui,
                                 p,
                                 Icon::Pause,
-                                "Pause download",
+                                "Cancel download",
                                 true,
                                 p.accent,
                             )
@@ -4788,12 +4905,20 @@ fn queue_row(
                     {
                         action = Some(RowAction::Remove);
                     }
+                    let can_edit_caption = !matches!(
+                        item.status,
+                        ItemStatus::Completed | ItemStatus::Uploading | ItemStatus::Sending
+                    );
                     if widgets::icon_button_enabled(
                         ui,
                         p,
                         Icon::Edit,
-                        "Edit caption",
-                        true,
+                        if can_edit_caption {
+                            "Edit caption"
+                        } else {
+                            "Caption cannot be edited while uploading or after delivery"
+                        },
+                        can_edit_caption,
                         secondary_tint,
                     )
                     .clicked()

@@ -77,7 +77,15 @@ impl FileSession {
     ///
     /// A corrupt session is renamed to `session.json.corrupt` rather than silently
     /// overwritten, so the user can inspect it.
+    #[cfg(test)]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FileSessionError> {
+        Self::open_with_policy(path, true)
+    }
+
+    pub fn open_with_policy(
+        path: impl AsRef<Path>,
+        allow_plaintext: bool,
+    ) -> Result<Self, FileSessionError> {
         let path = path.as_ref().to_path_buf();
         let mut data = SessionData::default();
 
@@ -97,11 +105,24 @@ impl FileSession {
                 } else {
                     match crate::crypto::unprotect_bytes(&bytes)
                         .map_err(FileSessionError::from)
-                        .and_then(|(plain, was_encrypted)| {
-                            let saved = serde_json::from_slice::<PersistedSession>(&plain)?;
+                        .and_then(|(mut plain, was_encrypted)| {
+                            if !was_encrypted && !allow_plaintext {
+                                crate::crypto::scrub_bytes(&mut plain);
+                                return Err(FileSessionError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "refusing unencrypted session file while encrypted state exists",
+                                )));
+                            }
+                            let saved = match serde_json::from_slice::<PersistedSession>(&plain) {
+                                Ok(saved) => saved,
+                                Err(err) => {
+                                    crate::crypto::scrub_bytes(&mut plain);
+                                    return Err(FileSessionError::from(err));
+                                }
+                            };
                             Ok((saved, plain, was_encrypted))
                         }) {
-                        Ok((saved, plain, was_encrypted)) => {
+                        Ok((saved, mut plain, was_encrypted)) => {
                             data.home_dc = saved.home_dc;
                             for option in saved.dc_options {
                                 data.dc_options.insert(option.id, option);
@@ -114,6 +135,7 @@ impl FileSession {
                                 // Transparently migrate legacy plaintext session to DPAPI-encrypted storage.
                                 let _ = crate::config::write_bytes_atomic(&path, &plain);
                             }
+                            crate::crypto::scrub_bytes(&mut plain);
                         }
                         Err(err) if is_corruption_error(&err) => {
                             quarantine_corrupt_session(&path, &bytes);
@@ -226,6 +248,12 @@ fn is_corruption_error(err: &FileSessionError) -> bool {
 /// remove it) so partial auth keys are never stranded in plaintext on disk.
 fn quarantine_corrupt_session(path: &Path, raw: &[u8]) {
     let corrupt_path = path.with_extension("json.corrupt");
+    if let Ok(meta) = std::fs::symlink_metadata(&corrupt_path)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
     if raw.starts_with(crate::crypto::ENCRYPTED_MAGIC) {
         let _ = std::fs::rename(path, &corrupt_path);
     } else {

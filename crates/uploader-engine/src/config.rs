@@ -34,6 +34,12 @@ impl fmt::Debug for ApiConfig {
     }
 }
 
+impl Drop for ApiConfig {
+    fn drop(&mut self) {
+        crate::crypto::scrub_string(&mut self.api_hash);
+    }
+}
+
 impl ApiConfig {
     pub fn is_complete(&self) -> bool {
         let hash = self.api_hash.trim();
@@ -49,6 +55,28 @@ pub struct InstanceLock {
     _file: fs::File,
 }
 
+/// Persisted non-sensitive UI preferences restored on startup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPrefs {
+    pub dark: bool,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub inspector_open: bool,
+    pub show_joined: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            sidebar_open: true,
+            sidebar_width: 322.0,
+            inspector_open: true,
+            show_joined: false,
+        }
+    }
+}
+
 /// All on-disk locations owned by the app.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -56,6 +84,7 @@ pub struct AppPaths {
     pub config: PathBuf,
     pub session: PathBuf,
     pub queue: PathBuf,
+    pub ui_prefs: PathBuf,
 }
 
 impl AppPaths {
@@ -73,7 +102,7 @@ impl AppPaths {
         // Never fall back to the current working directory. If the known-folder
         // lookup fails, writing config/session data into a repository or download
         // folder could leak API credentials and the Telegram auth key to Git.
-        let mut dir = override_dir.unwrap_or_else(|| {
+        let dir = override_dir.unwrap_or_else(|| {
             let base = directories::BaseDirs::new()
                 .map(|dirs| dirs.config_dir().to_path_buf())
                 .or_else(|| {
@@ -92,15 +121,12 @@ impl AppPaths {
             base.join("AmarGram")
         });
 
-        if path_safety::ensure_no_reparse_ancestors(&dir).is_err()
-            || fs::create_dir_all(&dir).is_err()
-        {
-            let fallback = std::env::temp_dir().join(format!("AmarGram-{}", std::process::id()));
-            if path_safety::ensure_no_reparse_ancestors(&fallback).is_ok()
-                && fs::create_dir_all(&fallback).is_ok()
-            {
-                dir = fallback;
+        if path_safety::ensure_no_reparse_ancestors(&dir).is_ok() {
+            if let Err(err) = fs::create_dir_all(&dir) {
+                tracing::error!(path = %dir.display(), %err, "could not create profile directory");
             }
+        } else {
+            tracing::error!(path = %dir.display(), "profile directory path contains an unsafe reparse point");
         }
 
         // BUG-FIX: Restrict data directory permissions so other users on a
@@ -115,6 +141,7 @@ impl AppPaths {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            ui_prefs: dir.join("ui_prefs.json"),
             dir,
         }
     }
@@ -149,9 +176,16 @@ impl AppPaths {
         }
     }
 
-    /// True if either `config.json` or `session.json` already uses DPAPI encryption.
+    /// True if any persisted state file already uses DPAPI encryption.
     pub(crate) fn has_encrypted_state(&self) -> bool {
-        is_encrypted_file(&self.config) || is_encrypted_file(&self.session)
+        is_encrypted_file(&self.config)
+            || is_encrypted_file(&self.session)
+            || is_encrypted_file(&self.queue)
+    }
+
+    /// True if `config.json` or `queue.json` already uses DPAPI encryption.
+    pub(crate) fn has_encrypted_state_excluding_session(&self) -> bool {
+        is_encrypted_file(&self.config) || is_encrypted_file(&self.queue)
     }
 
     pub fn load_config(&self) -> ApiConfig {
@@ -159,11 +193,12 @@ impl AppPaths {
     }
 
     pub(crate) fn load_config_checked(&self) -> (ApiConfig, bool) {
-        match read_json_checked::<ApiConfig>(&self.config, true) {
+        let allow_plaintext = !(is_encrypted_file(&self.session) || is_encrypted_file(&self.queue));
+        match read_json_checked::<ApiConfig>(&self.config, allow_plaintext) {
             JsonReadOutcome::Ok(mut config) => {
                 config.api_hash = config.api_hash.trim().to_string();
                 if !config.is_complete() {
-                    config.api_hash.clear();
+                    crate::crypto::scrub_string(&mut config.api_hash);
                     if config.api_id < 0 {
                         config.api_id = 0;
                     }
@@ -216,6 +251,19 @@ pub(crate) fn read_json_checked<T: for<'de> Deserialize<'de>>(
     path: &Path,
     allow_plaintext: bool,
 ) -> JsonReadOutcome<T> {
+    if let Some(parent) = path.parent()
+        && path_safety::ensure_no_reparse_ancestors(parent).is_err()
+    {
+        return JsonReadOutcome::Corrupt;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => return JsonReadOutcome::Corrupt,
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return JsonReadOutcome::Missing;
+        }
+        Err(_) => return JsonReadOutcome::Corrupt,
+    }
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -234,19 +282,25 @@ pub(crate) fn read_json_checked<T: for<'de> Deserialize<'de>>(
     if bytes.len() as u64 > MAX_JSON_BYTES {
         return JsonReadOutcome::Corrupt;
     }
-    let Ok((plain, was_encrypted)) = crate::crypto::unprotect_bytes(&bytes) else {
+    let Ok((mut plain, was_encrypted)) = crate::crypto::unprotect_bytes(&bytes) else {
         return JsonReadOutcome::Corrupt;
     };
     if !was_encrypted && !allow_plaintext {
+        crate::crypto::scrub_bytes(&mut plain);
         return JsonReadOutcome::Corrupt;
     }
-    let Ok(parsed) = serde_json::from_slice::<T>(&plain) else {
-        return JsonReadOutcome::Corrupt;
+    let parsed = match serde_json::from_slice::<T>(&plain) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            crate::crypto::scrub_bytes(&mut plain);
+            return JsonReadOutcome::Corrupt;
+        }
     };
     if !was_encrypted {
         // Migrate legacy plaintext JSON files to encrypted storage in place.
         let _ = write_bytes_atomic(path, &plain);
     }
+    crate::crypto::scrub_bytes(&mut plain);
     JsonReadOutcome::Ok(parsed)
 }
 
@@ -259,14 +313,17 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 
 /// Writes JSON through a temporary file so a crash cannot truncate the original.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(value)?;
+    let mut bytes = serde_json::to_vec_pretty(value)?;
     if bytes.len() as u64 > MAX_JSON_BYTES {
+        crate::crypto::scrub_bytes(&mut bytes);
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "state file is too large",
         ));
     }
-    write_bytes_atomic(path, &bytes)
+    let res = write_bytes_atomic(path, &bytes);
+    crate::crypto::scrub_bytes(&mut bytes);
+    res
 }
 
 /// Atomic encrypted write used for config, queue and session data. Uses a unique
@@ -446,6 +503,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            ui_prefs: dir.join("ui_prefs.json"),
             dir: dir.clone(),
         };
         let first = paths.try_lock_instance().unwrap();

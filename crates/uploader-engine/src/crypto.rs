@@ -44,7 +44,26 @@ pub fn protect_bytes(plaintext: &[u8]) -> io::Result<Vec<u8>> {
 
 #[cfg(not(windows))]
 pub fn protect_bytes(plaintext: &[u8]) -> io::Result<Vec<u8>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "at-rest DPAPI encryption is only supported on Windows; persisting state unencrypted"
+        );
+    }
     Ok(plaintext.to_vec())
+}
+
+/// Best-effort in-memory scrubbing for sensitive byte buffers under `#![forbid(unsafe_code)]`.
+pub fn scrub_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
+/// Best-effort in-memory scrubbing for sensitive strings under `#![forbid(unsafe_code)]`.
+pub fn scrub_string(secret: &mut String) {
+    let mut owned = std::mem::take(secret).into_bytes();
+    scrub_bytes(&mut owned);
 }
 
 /// Decrypts `stored` if prefixed with [`ENCRYPTED_MAGIC`], returning
