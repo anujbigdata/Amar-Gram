@@ -1071,7 +1071,11 @@ impl UploaderApp {
                                 if widgets::icon_button_toggle(
                                     ui,
                                     p,
-                                    if self.show_api_hash { Icon::EyeOff } else { Icon::Eye },
+                                    if self.show_api_hash {
+                                        Icon::EyeOff
+                                    } else {
+                                        Icon::Eye
+                                    },
                                     if self.show_api_hash {
                                         "Hide API hash"
                                     } else {
@@ -1086,8 +1090,7 @@ impl UploaderApp {
                                 resp
                             })
                             .inner;
-                        if id_response.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        if id_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         {
                             hash_response.request_focus();
                         }

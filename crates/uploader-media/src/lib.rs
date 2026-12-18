@@ -184,10 +184,11 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaError> {
 
     match probe.kind {
         MediaKind::Image => {
-            file.seek(SeekFrom::Start(0)).map_err(|source| MediaError::Io {
-                path: probe.path.clone(),
-                source,
-            })?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|source| MediaError::Io {
+                    path: probe.path.clone(),
+                    source,
+                })?;
             let mut reader = ImageReader::new(std::io::BufReader::new(file))
                 .with_guessed_format()
                 .map_err(|source| MediaError::Io {

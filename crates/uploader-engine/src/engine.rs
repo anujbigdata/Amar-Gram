@@ -1624,7 +1624,9 @@ impl Engine {
                 .cloned()
         };
         let Some(remote) = remote else {
-            self.set_error("That file is no longer in the current file list. Refresh and try again.");
+            self.set_error(
+                "That file is no longer in the current file list. Refresh and try again.",
+            );
             return;
         };
 
