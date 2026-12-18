@@ -5,6 +5,21 @@ channel you own. Files are sent **as documents**, **one at a time**, in **natura
 (1, 2, 3, 10 rather than 1, 10, 2, 3), with pause, resume, automatic recovery
 from a dropped internet connection, and per-file progress.
 
+## Download (portable)
+
+Download the latest portable Windows x64 build from
+[GitHub Releases](https://github.com/anujbigdata/Amar-Gram/releases):
+
+1. Download `Amar-Gram-v<version>-windows-x64-portable.zip` and its `.sha256` file.
+2. Verify the zip in PowerShell:
+   `Get-FileHash .\Amar-Gram-v<version>-windows-x64-portable.zip -Algorithm SHA256`
+3. Extract the zip, open the `Amar-Gram-v<version>-windows-x64` folder, and run
+   `amar-gram.exe`.
+
+No installer is required. The bundle contains the statically linked x64 executable,
+`README.txt`, and `LICENSE`; app data is still stored in `%APPDATA%\AmarGram`.
+Builds are not code-signed, so Windows SmartScreen may show a warning on first launch.
+
 Built with **100% pure Rust**:
 
 | Layer | Technology |
@@ -30,6 +45,19 @@ cargo build --release -p amar-gram
 
 The release profile uses thin LTO, one codegen unit and symbol stripping. The binary
 links only against the system libraries used by wgpu/winit.
+
+### Portable release package
+
+Packaging requires the MSVC toolchain and reads the version from `Cargo.toml`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-portable.ps1
+```
+
+The script builds `x86_64-pc-windows-msvc` with the C runtime linked statically and
+writes `Amar-Gram-v<version>-windows-x64-portable.zip` plus a `.sha256` checksum to
+`dist/`. To publish a release, tag the matching version (for example `v0.1.0`) and
+attach both generated files to the GitHub Release.
 
 ## First run
 
