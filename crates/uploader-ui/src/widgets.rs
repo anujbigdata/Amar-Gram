@@ -415,11 +415,6 @@ pub fn text_field_id(
     )
 }
 
-/// Properly layered search input: background painted before TextEdit, border/icon/clear on top.
-pub fn search_input(ui: &mut Ui, p: &Palette, value: &mut String, hint: &str) -> Response {
-    search_input_id(ui, p, "sidebar_search_edit", value, hint)
-}
-
 pub fn search_input_id(
     ui: &mut Ui,
     p: &Palette,
@@ -532,6 +527,180 @@ pub fn search_input_id(
     response
 }
 
+/// Full-capsule search bar matching Telegram macOS / Unigram Liquid Glass; returns `(response, outer_rect)`.
+pub fn pill_search_input_id(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    value: &mut String,
+    hint: &str,
+) -> (Response, egui::Rect) {
+    let width = ui.available_width();
+    let height = 38.0;
+    let (outer_rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let has_text = !value.is_empty();
+    let id = ui.make_persistent_id(id_salt);
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let focus_t = motion::transition_bool(
+        ui.ctx(),
+        id.with("focus_anim"),
+        focused,
+        0.14,
+        Curve::EaseOutStrong,
+    );
+
+    let radius = CornerRadius::same(19);
+    let well_fill = if p.dark {
+        Color32::from_rgba_unmultiplied(0x0E, 0x13, 0x1C, 68)
+    } else {
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 96)
+    };
+    ui.painter().rect_filled(outer_rect, radius, well_fill);
+
+    let left_pad = 36.0;
+    let right_pad = if has_text { 32.0 } else { 14.0 };
+    let edit_rect = egui::Rect::from_min_max(
+        pos2(outer_rect.left() + left_pad, outer_rect.top()),
+        pos2(
+            (outer_rect.right() - right_pad).max(outer_rect.left() + left_pad + 24.0),
+            outer_rect.bottom(),
+        ),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    let response = child.add_sized(
+        edit_rect.size(),
+        TextEdit::singleline(value)
+            .id(id)
+            .hint_text(RichText::new(hint).color(p.muted))
+            .font(TextStyle::Body)
+            .align(Align2::LEFT_CENTER)
+            .margin(Margin::symmetric(2, 0))
+            .frame(egui::Frame::NONE),
+    );
+
+    let border = motion::lerp_color(p.stroke_strong, p.accent, focus_t * 0.85);
+    ui.painter().rect_stroke(
+        outer_rect,
+        radius,
+        Stroke::new(if focus_t > 0.2 { 1.3 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    let icon_color = motion::lerp_color(p.muted, p.accent, focus_t * 0.75);
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            pos2(outer_rect.left() + 19.0, outer_rect.center().y),
+            Vec2::splat(15.0),
+        ),
+        Icon::Search,
+        icon_color,
+        1.6,
+    );
+
+    if has_text {
+        let clear_rect = egui::Rect::from_center_size(
+            pos2(outer_rect.right() - 18.0, outer_rect.center().y),
+            Vec2::splat(20.0),
+        );
+        let clear_resp = ui.interact(clear_rect, id.with("clear"), Sense::click());
+        let clear_hover = motion::transition_bool(
+            ui.ctx(),
+            clear_resp.id.with("hover"),
+            clear_resp.hovered(),
+            0.12,
+            Curve::EaseOutStrong,
+        );
+        if clear_hover > 0.01 {
+            ui.painter().circle_filled(
+                clear_rect.center(),
+                9.0,
+                motion::with_alpha(p.card_hover, clear_hover),
+            );
+        }
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(clear_rect.center(), Vec2::splat(11.0)),
+            Icon::X,
+            motion::lerp_color(p.faint, p.text, clear_hover),
+            1.6,
+        );
+        if clear_resp.clicked() {
+            value.clear();
+            response.request_focus();
+        }
+        clear_resp.on_hover_text("Clear search");
+    }
+
+    (response, outer_rect)
+}
+
+/// Formats unread badge text matching Telegram desktop/macOS compact pills.
+pub fn format_unread_count(count: u32) -> String {
+    if count >= 1000 {
+        format!("{:.1}K", (count as f32 / 1000.0).min(99.9))
+    } else {
+        count.to_string()
+    }
+}
+
+/// Draws a Telegram-style capsule unread badge centered around `center`.
+pub fn paint_unread_badge(
+    painter: &egui::Painter,
+    p: &Palette,
+    center: egui::Pos2,
+    count: u32,
+    muted: bool,
+    height: f32,
+) {
+    paint_unread_badge_cutout(painter, p, center, count, muted, height, None);
+}
+
+/// Draws an unread badge with an optional cutout halo ring so overlapping icons
+/// stay legible (matching Telegram macOS's `LeftSidebarLoom.cutout`).
+pub fn paint_unread_badge_cutout(
+    painter: &egui::Painter,
+    p: &Palette,
+    center: egui::Pos2,
+    count: u32,
+    muted: bool,
+    height: f32,
+    cutout_color: Option<Color32>,
+) {
+    if count == 0 {
+        return;
+    }
+    let text = format_unread_count(count);
+    let galley = painter.layout_no_wrap(
+        text,
+        theme::semibold((height * 0.56).clamp(9.5, 11.5)),
+        Color32::WHITE,
+    );
+    let w = (galley.size().x + height * 0.65).max(height);
+    let rect = egui::Rect::from_center_size(center, vec2(w, height));
+    if let Some(halo) = cutout_color {
+        painter.rect_filled(
+            rect.expand(1.75),
+            CornerRadius::same(((height + 3.5) * 0.5) as u8),
+            halo,
+        );
+    }
+    let bg = if muted {
+        if p.dark {
+            Color32::from_rgba_unmultiplied(0x63, 0x6E, 0x80, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(0x8D, 0x99, 0xAA, 232)
+        }
+    } else {
+        p.accent
+    };
+    painter.rect_filled(rect, CornerRadius::same((height * 0.5) as u8), bg);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+}
+
 pub fn caption_field(ui: &mut Ui, value: &mut String, height: f32) -> Response {
     ui.add_sized(
         [ui.available_width(), height],
@@ -549,19 +718,6 @@ pub fn section_label(ui: &mut Ui, p: &Palette, text: &str) {
             .font(theme::semibold(10.0))
             .color(p.faint),
     );
-}
-
-/// Thin vertical seams between the workspace panes, inset from the window edges.
-/// Painted last so that clipped scroll content never interrupts them, at the
-/// exact edges reported by the layout in the same frame.
-pub fn workspace_rails(painter: &egui::Painter, p: &Palette, seams: &[f32], bounds: egui::Rect) {
-    for &x in seams {
-        painter.vline(
-            x.round() + 0.5,
-            bounds.y_range().shrink(12.0),
-            Stroke::new(1.0, p.stroke),
-        );
-    }
 }
 
 pub fn divider(ui: &mut Ui, p: &Palette) {
@@ -866,30 +1022,27 @@ pub fn paint_avatar(
     title: &str,
 ) {
     let palette = [
-        Color32::from_rgb(0x28, 0x9E, 0xE6),
-        Color32::from_rgb(0x6C, 0x7E, 0xE1),
-        Color32::from_rgb(0x2F, 0xC4, 0x7D),
-        Color32::from_rgb(0xE6, 0xA2, 0x3C),
-        Color32::from_rgb(0xD9, 0x6B, 0xA0),
-        Color32::from_rgb(0x45, 0xBA, 0xB3),
+        Color32::from_rgb(0x2B, 0x95, 0xEC),
+        Color32::from_rgb(0x6D, 0x72, 0xE6),
+        Color32::from_rgb(0x29, 0xBA, 0x6E),
+        Color32::from_rgb(0xE0, 0x8A, 0x35),
+        Color32::from_rgb(0xD6, 0x5B, 0x96),
+        Color32::from_rgb(0x30, 0xB2, 0xAE),
     ];
     let hash = title.bytes().fold(0u32, |acc, byte| {
         acc.wrapping_mul(31).wrapping_add(byte as u32)
     });
     let fill = palette[(hash as usize) % palette.len()];
-    painter.circle_filled(
-        center,
-        size / 2.0,
-        fill.gamma_multiply(if p.dark { 0.24 } else { 0.16 }),
-    );
+    let top_tint = fill.gamma_multiply(if p.dark { 0.88 } else { 0.92 });
+    painter.circle_filled(center, size / 2.0, top_tint);
     painter.circle_stroke(
         center,
         size / 2.0 - 0.5,
-        Stroke::new(1.0, fill.gamma_multiply(0.42)),
+        Stroke::new(1.0, Color32::from_white_alpha(if p.dark { 46 } else { 80 })),
     );
     let letters = initials(title);
-    let galley = painter.layout_no_wrap(letters, theme::semibold(size * 0.36), fill);
-    painter.galley(center - galley.size() / 2.0, galley, fill);
+    let galley = painter.layout_no_wrap(letters, theme::semibold(size * 0.37), Color32::WHITE);
+    painter.galley(center - galley.size() / 2.0, galley, Color32::WHITE);
 }
 
 pub fn initials(title: &str) -> String {
@@ -910,4 +1063,25 @@ pub fn field_label(ui: &mut Ui, p: &Palette, text: &str) {
             .font(theme::semibold(12.0))
             .color(p.text),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_badge_formatting_handles_small_and_large_counts() {
+        assert_eq!(format_unread_count(5), "5");
+        assert_eq!(format_unread_count(999), "999");
+        assert_eq!(format_unread_count(1200), "1.2K");
+        assert_eq!(format_unread_count(1250), "1.2K");
+        assert_eq!(format_unread_count(1350), "1.4K");
+    }
+
+    #[test]
+    fn initials_handles_single_and_multi_word_titles() {
+        assert_eq!(initials("All Chats"), "AC");
+        assert_eq!(initials("Amar"), "A");
+        assert_eq!(initials("   "), "?");
+    }
 }

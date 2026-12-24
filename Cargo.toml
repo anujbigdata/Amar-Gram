@@ -2,6 +2,7 @@
 members = [
     "crates/uploader-media",
     "crates/uploader-engine",
+    "crates/uploader-win-glass",
     "crates/uploader-ui",
     "apps/amar-gram",
 ]
@@ -16,6 +17,7 @@ license = "MIT"
 [workspace.dependencies]
 uploader-media = { path = "crates/uploader-media" }
 uploader-engine = { path = "crates/uploader-engine" }
+uploader-win-glass = { path = "crates/uploader-win-glass" }
 uploader-ui = { path = "crates/uploader-ui" }
 
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net"] }

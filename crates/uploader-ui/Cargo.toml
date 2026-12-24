@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 liquid-rust.workspace = true
 uploader-engine.workspace = true
+uploader-win-glass.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rfd = "0.15"

@@ -1,0 +1,13 @@
+[package]
+name = "uploader-win-glass"
+description = "Windows 11 DWM Acrylic/Mica and dark-mode frame integration for Amar Gram"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls"] }

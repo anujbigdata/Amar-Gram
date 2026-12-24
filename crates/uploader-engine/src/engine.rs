@@ -31,9 +31,10 @@ use crate::path_safety::{
 };
 use crate::session::FileSession;
 use crate::types::{
-    AccountInfo, AuthState, ChatFileFilter, ChatFolder, ChatKind, ChatSummary, DownloadItem,
-    DownloadStatus, EngineCommand, EngineSnapshot, ItemStatus, NewChatKind, RemoteFileSummary,
-    TopicSummary, UploadItem, UploadMode,
+    AccountInfo, AuthState, CallDirection, CallSummary, ChatFileFilter, ChatFolder, ChatKind,
+    ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand, EngineSnapshot,
+    FolderIconKind, ItemStatus, NewChatKind, RemoteFileSummary, TopicSummary, UploadItem,
+    UploadMode, now_unix,
 };
 use crate::upload::{QueueController, Target, progress_ticker};
 
@@ -118,6 +119,7 @@ struct Engine {
     queue_account: Option<i64>,
     account_switched: bool,
     peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
+    contact_peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
     login_token: Option<LoginToken>,
     password_token: Option<PasswordToken>,
     next_id: u64,
@@ -167,6 +169,7 @@ impl Engine {
         let target_slot = Arc::new(Mutex::new(None));
         let session_slot = Arc::new(Mutex::new(None));
         let peer_refs = Arc::new(Mutex::new(HashMap::new()));
+        let contact_peer_refs = Arc::new(Mutex::new(HashMap::new()));
         let cancel_tokens = Arc::new(Mutex::new(HashMap::new()));
         let progress = Arc::new(Mutex::new(HashMap::new()));
         let wake = Arc::new(Notify::new());
@@ -241,6 +244,7 @@ impl Engine {
             queue_account,
             account_switched: false,
             peer_refs,
+            contact_peer_refs,
             login_token: None,
             password_token: None,
             next_id,
@@ -405,6 +409,7 @@ impl Engine {
                     install_dialogs(
                         &self.state,
                         &self.peer_refs,
+                        &self.contact_peer_refs,
                         &self.target_slot,
                         chats,
                         folders,
@@ -565,7 +570,12 @@ impl Engine {
                     state.connection = "Online".into();
                     state.account = None;
                     state.chats.clear();
+                    state.folders.clear();
+                    state.contacts.clear();
+                    state.calls.clear();
                     state.chats_loading = false;
+                    state.contacts_loading = false;
+                    state.calls_loading = false;
                     state.selected_chat = None;
                     state.selected_topic = None;
                     state.topics.clear();
@@ -573,6 +583,7 @@ impl Engine {
                 }
                 self.target_slot.lock().take();
                 self.peer_refs.lock().clear();
+                self.contact_peer_refs.lock().clear();
                 self.notify();
             }
             Err(error) => {
@@ -611,6 +622,7 @@ impl Engine {
         // files from the previous account.
         self.target_slot.lock().take();
         self.peer_refs.lock().clear();
+        self.contact_peer_refs.lock().clear();
         *self.chat_files_cursor.lock() = ChatFilesCursor::default();
         self.chat_files_request_id.fetch_add(1, Ordering::Relaxed);
         self.global_search_request_id
@@ -621,6 +633,12 @@ impl Engine {
             state.account = Some(account);
             state.chats.clear();
             state.folders.clear();
+            state.contacts.clear();
+            state.contacts_loading = false;
+            state.contacts_error = None;
+            state.calls.clear();
+            state.calls_loading = false;
+            state.calls_error = None;
             state.chats_loading = false;
             state.chats_error = None;
             state.selected_chat = None;
@@ -691,6 +709,8 @@ impl Engine {
         }
         self.notify();
         self.spawn_dialog_refresh();
+        self.spawn_contacts_refresh();
+        self.spawn_calls_refresh();
         if let Some(session) = &self.session {
             let _ = session.force_save();
         }
@@ -713,6 +733,7 @@ impl Engine {
         let state = Arc::clone(&self.state);
         let notifier = Arc::clone(&self.notifier);
         let peer_refs = Arc::clone(&self.peer_refs);
+        let contact_peer_refs = Arc::clone(&self.contact_peer_refs);
         let target_slot = Arc::clone(&self.target_slot);
         let self_peer = self.self_peer;
         tokio::spawn(async move {
@@ -731,6 +752,7 @@ impl Engine {
                     install_dialogs(
                         &state,
                         &peer_refs,
+                        &contact_peer_refs,
                         &target_slot,
                         chats,
                         folders,
@@ -744,6 +766,123 @@ impl Engine {
                     {
                         state.chats_loading = false;
                         state.chats_error = Some(error);
+                    }
+                }
+            }
+            notifier.notify();
+        });
+    }
+
+    fn spawn_contacts_refresh(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let account_id = {
+            let state = self.state.read();
+            if !state.auth.is_authenticated() {
+                return;
+            }
+            let Some(account) = &state.account else {
+                return;
+            };
+            account.id
+        };
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        let peer_refs = Arc::clone(&self.peer_refs);
+        let contact_peer_refs = Arc::clone(&self.contact_peer_refs);
+        tokio::spawn(async move {
+            {
+                let mut state = state.write();
+                if !state.auth.is_authenticated()
+                    || state.account.as_ref().map(|account| account.id) != Some(account_id)
+                {
+                    return;
+                }
+                state.contacts_loading = true;
+                state.contacts_error = None;
+            }
+            notifier.notify();
+            match gather_contacts(&client).await {
+                Ok(entries) => {
+                    install_contacts(
+                        &state,
+                        &peer_refs,
+                        &contact_peer_refs,
+                        entries,
+                        Some(account_id),
+                    );
+                }
+                Err(error) => {
+                    let mut state = state.write();
+                    if state.auth.is_authenticated()
+                        && state.account.as_ref().map(|account| account.id) == Some(account_id)
+                    {
+                        state.contacts_loading = false;
+                        state.contacts_error = Some(error);
+                    }
+                }
+            }
+            notifier.notify();
+        });
+    }
+
+    fn spawn_calls_refresh(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let account_id = {
+            let state = self.state.read();
+            if !state.auth.is_authenticated() {
+                return;
+            }
+            let Some(account) = &state.account else {
+                return;
+            };
+            account.id
+        };
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        let peer_refs = Arc::clone(&self.peer_refs);
+        let contact_peer_refs = Arc::clone(&self.contact_peer_refs);
+        tokio::spawn(async move {
+            {
+                let mut state = state.write();
+                if !state.auth.is_authenticated()
+                    || state.account.as_ref().map(|account| account.id) != Some(account_id)
+                {
+                    return;
+                }
+                state.calls_loading = true;
+                state.calls_error = None;
+            }
+            notifier.notify();
+            match gather_calls(&client).await {
+                Ok((calls, call_refs)) => {
+                    let mut state = state.write();
+                    if state.auth.is_authenticated()
+                        && state.account.as_ref().map(|account| account.id) == Some(account_id)
+                    {
+                        {
+                            let mut prefs = peer_refs.lock();
+                            let mut cprefs = contact_peer_refs.lock();
+                            for (id, peer_ref) in call_refs {
+                                prefs.entry(id).or_insert(peer_ref);
+                                cprefs.entry(id).or_insert(peer_ref);
+                            }
+                        }
+                        state.calls = calls;
+                        state.calls_loading = false;
+                        state.calls_error = None;
+                    }
+                }
+                Err(error) => {
+                    let mut state = state.write();
+                    if state.auth.is_authenticated()
+                        && state.account.as_ref().map(|account| account.id) == Some(account_id)
+                    {
+                        state.calls_loading = false;
+                        state.calls_error = Some(error);
                     }
                 }
             }
@@ -916,6 +1055,20 @@ impl Engine {
                     self.set_error("Connect to Telegram first");
                 }
             }
+            EngineCommand::RefreshContacts => {
+                if self.client.is_some() {
+                    self.spawn_contacts_refresh();
+                } else {
+                    self.set_error("Connect to Telegram first");
+                }
+            }
+            EngineCommand::RefreshCalls => {
+                if self.client.is_some() {
+                    self.spawn_calls_refresh();
+                } else {
+                    self.set_error("Connect to Telegram first");
+                }
+            }
             EngineCommand::CreateChat { kind, title, about } => {
                 self.create_chat(kind, title, about).await;
             }
@@ -1023,12 +1176,16 @@ impl Engine {
             state.connection = "Connecting".into();
             state.account = None;
             state.chats.clear();
+            state.folders.clear();
+            state.contacts.clear();
+            state.calls.clear();
             state.selected_chat = None;
             state.topics.clear();
             state.selected_topic = None;
             state.last_error = None;
         }
         self.peer_refs.lock().clear();
+        self.contact_peer_refs.lock().clear();
         self.target_slot.lock().take();
         self.notify();
 
@@ -1235,6 +1392,7 @@ impl Engine {
         self.remote_media.lock().clear();
         self.target_slot.lock().take();
         self.peer_refs.lock().clear();
+        self.contact_peer_refs.lock().clear();
         *self.chat_files_cursor.lock() = ChatFilesCursor::default();
         self.chat_files_request_id.fetch_add(1, Ordering::Relaxed);
         self.global_search_request_id
@@ -1252,6 +1410,12 @@ impl Engine {
             state.folders.clear();
             state.chats_loading = false;
             state.chats_error = None;
+            state.contacts.clear();
+            state.contacts_loading = false;
+            state.contacts_error = None;
+            state.calls.clear();
+            state.calls_loading = false;
+            state.calls_error = None;
             state.selected_chat = None;
             state.topics.clear();
             state.selected_topic = None;
@@ -1302,18 +1466,39 @@ impl Engine {
             self.set_error("Pause uploads before changing the destination");
             return;
         }
-        let Some(peer_ref) = self.peer_refs.lock().get(&chat_id).copied() else {
+        let Some(peer_ref) = self
+            .peer_refs
+            .lock()
+            .get(&chat_id)
+            .copied()
+            .or_else(|| self.contact_peer_refs.lock().get(&chat_id).copied())
+        else {
             self.set_error("That chat is not available yet. Refresh your chat list.");
             return;
         };
-        let summary = self
-            .state
-            .read()
-            .chats
-            .iter()
-            .find(|chat| chat.id == chat_id)
-            .cloned();
-        let Some(summary) = summary else {
+        let target_info = {
+            let state = self.state.read();
+            state
+                .chats
+                .iter()
+                .find(|chat| chat.id == chat_id)
+                .map(|chat| (chat.title.clone(), chat.forum))
+                .or_else(|| {
+                    state
+                        .contacts
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .map(|c| (c.name.clone(), false))
+                })
+                .or_else(|| {
+                    state
+                        .calls
+                        .iter()
+                        .find(|c| c.peer_id == chat_id)
+                        .map(|c| (c.peer_name.clone(), false))
+                })
+        };
+        let Some((title, forum)) = target_info else {
             self.set_error("That chat is no longer in your list.");
             return;
         };
@@ -1329,15 +1514,13 @@ impl Engine {
             state.selected_chat = Some(chat_id);
             state.selected_topic = None;
             state.topics.clear();
-            state.topics_loading = summary.forum;
+            state.topics_loading = forum;
             state.last_error = None;
-            state.set_notice(format!("Destination: {}", summary.title), false);
+            state.set_notice(format!("Destination: {title}"), false);
         }
         self.notify();
 
-        if summary.forum
-            && let Some(client) = self.client.clone()
-        {
+        if forum && let Some(client) = self.client.clone() {
             let state = Arc::clone(&self.state);
             let notifier = Arc::clone(&self.notifier);
             tokio::spawn(async move {
@@ -1401,18 +1584,39 @@ impl Engine {
             self.set_error("Connect to Telegram first");
             return;
         };
-        let Some(peer) = self.peer_refs.lock().get(&chat_id).copied() else {
+        let Some(peer) = self
+            .peer_refs
+            .lock()
+            .get(&chat_id)
+            .copied()
+            .or_else(|| self.contact_peer_refs.lock().get(&chat_id).copied())
+        else {
             return;
         };
         let query = clean_display_text(&query);
-        let chat_title = self
-            .state
-            .read()
-            .chats
-            .iter()
-            .find(|chat| chat.id == chat_id)
-            .map(|chat| chat.title.clone())
-            .unwrap_or_default();
+        let chat_title = {
+            let state = self.state.read();
+            state
+                .chats
+                .iter()
+                .find(|chat| chat.id == chat_id)
+                .map(|chat| chat.title.clone())
+                .or_else(|| {
+                    state
+                        .contacts
+                        .iter()
+                        .find(|contact| contact.id == chat_id)
+                        .map(|contact| contact.name.clone())
+                })
+                .or_else(|| {
+                    state
+                        .calls
+                        .iter()
+                        .find(|call| call.peer_id == chat_id)
+                        .map(|call| call.peer_name.clone())
+                })
+                .unwrap_or_default()
+        };
 
         let key = (chat_id, topic_id, filter, query.clone());
         let (offsets, exhausted) = {
@@ -1610,7 +1814,9 @@ impl Engine {
             self.set_error("Sign in before downloading files");
             return;
         }
-        if self.peer_refs.lock().get(&chat_id).is_none() {
+        if self.peer_refs.lock().get(&chat_id).is_none()
+            && self.contact_peer_refs.lock().get(&chat_id).is_none()
+        {
             self.set_error("That chat is not available yet");
             return;
         }
@@ -2509,10 +2715,17 @@ async fn gather_dialogs(
     client: &Client,
     self_peer: Option<PeerRef>,
 ) -> Result<(Vec<(ChatSummary, PeerRef)>, Vec<ChatFolder>), String> {
-    let mut chats = collect_dialogs(client).await?;
+    let entries = collect_dialogs(client).await?;
+    let mut chats = Vec::with_capacity(entries.len() + 1);
+    let mut meta_by_id = HashMap::with_capacity(entries.len() + 1);
+    for (summary, peer_ref, meta) in entries {
+        meta_by_id.insert(summary.id, meta);
+        chats.push((summary, peer_ref));
+    }
     if let Some(peer) = self_peer {
         let id = chat_key(peer.id);
         if !chats.iter().any(|(chat, _)| chat.id == id) {
+            meta_by_id.insert(id, DialogMeta::default());
             chats.push((
                 ChatSummary {
                     id,
@@ -2522,19 +2735,28 @@ async fn gather_dialogs(
                     forum: false,
                     created_by_me: true,
                     archived: false,
+                    unread_count: 0,
+                    muted: false,
                 },
                 peer,
             ));
         }
     }
     sort_chats(&mut chats);
-    let folders = gather_folders(client, &chats).await;
+    let folders = gather_folders(client, &chats, &meta_by_id).await;
     Ok((chats, folders))
+}
+
+#[derive(Clone, Copy, Default)]
+struct DialogMeta {
+    is_bot: bool,
+    is_contact: bool,
 }
 
 fn install_dialogs(
     state: &Arc<RwLock<EngineSnapshot>>,
     peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
+    contact_peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
     target_slot: &Arc<Mutex<Option<Target>>>,
     chats: Vec<(ChatSummary, PeerRef)>,
     folders: Vec<ChatFolder>,
@@ -2557,14 +2779,19 @@ fn install_dialogs(
     {
         return;
     }
+    for (id, peer_ref) in contact_peer_refs.lock().iter() {
+        refs.entry(*id).or_insert(*peer_ref);
+    }
     *peer_refs.lock() = refs;
     state.chats = summaries;
     state.folders = folders;
     state.chats_loading = false;
     state.chats_error = None;
-    let selection_missing = state
-        .selected_chat
-        .is_none_or(|id| !state.chats.iter().any(|chat| chat.id == id));
+    let selection_missing = state.selected_chat.is_none_or(|id| {
+        !state.chats.iter().any(|chat| chat.id == id)
+            && !state.contacts.iter().any(|contact| contact.id == id)
+            && !state.calls.iter().any(|call| call.peer_id == id)
+    });
     if selection_missing {
         // A refresh can remove the selected chat (left, deleted, or hidden in a
         // different account). Clear the upload target too, otherwise the queue
@@ -2574,6 +2801,34 @@ fn install_dialogs(
         state.topics.clear();
         target_slot.lock().take();
     }
+}
+
+fn install_contacts(
+    state: &Arc<RwLock<EngineSnapshot>>,
+    peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
+    contact_peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
+    entries: Vec<(ContactSummary, PeerRef)>,
+    expected_account: Option<i64>,
+) {
+    let mut summaries = Vec::with_capacity(entries.len());
+    let mut c_refs = HashMap::with_capacity(entries.len());
+    for (contact, peer_ref) in entries {
+        c_refs.insert(contact.id, peer_ref);
+        summaries.push(contact);
+    }
+    let mut state = state.write();
+    if !state.auth.is_authenticated()
+        || state.account.as_ref().map(|account| account.id) != expected_account
+    {
+        return;
+    }
+    peer_refs
+        .lock()
+        .extend(c_refs.iter().map(|(k, v)| (*k, *v)));
+    *contact_peer_refs.lock() = c_refs;
+    state.contacts = summaries;
+    state.contacts_loading = false;
+    state.contacts_error = None;
 }
 
 fn created_channel_id(updates: &tl::enums::Updates) -> Option<i64> {
@@ -2590,7 +2845,9 @@ fn created_channel_id(updates: &tl::enums::Updates) -> Option<i64> {
     })
 }
 
-async fn collect_dialogs(client: &Client) -> Result<Vec<(ChatSummary, PeerRef)>, String> {
+async fn collect_dialogs(
+    client: &Client,
+) -> Result<Vec<(ChatSummary, PeerRef, DialogMeta)>, String> {
     let mut dialogs = client.iter_dialogs();
     let mut chats = Vec::new();
     let mut scanned = 0usize;
@@ -2603,16 +2860,33 @@ async fn collect_dialogs(client: &Client) -> Result<Vec<(ChatSummary, PeerRef)>,
         if chats.len() >= MAX_DIALOGS || scanned > MAX_SCANNED_DIALOGS {
             break;
         }
-        let summary = summarize_dialog(&dialog);
-        if summary.kind == ChatKind::User {
+        if matches!(dialog.peer(), Peer::User(u) if u.deleted()) {
             continue;
         }
-        chats.push((summary, dialog.peer_ref()));
+        let (summary, meta) = summarize_dialog(&dialog);
+        chats.push((summary, dialog.peer_ref(), meta));
     }
     Ok(chats)
 }
 
-fn summarize_dialog(dialog: &grammers_client::peer::Dialog) -> ChatSummary {
+fn dialog_unread_and_muted(raw: &tl::enums::Dialog, now: i32) -> (u32, bool) {
+    match raw {
+        tl::enums::Dialog::Dialog(d) => {
+            let unread = u32::try_from(d.unread_count.max(0)).unwrap_or(0);
+            let unread = if unread == 0 && d.unread_mark {
+                1
+            } else {
+                unread
+            };
+            let tl::enums::PeerNotifySettings::Settings(ns) = &d.notify_settings;
+            let muted = ns.silent == Some(true) || ns.mute_until.is_some_and(|until| until > now);
+            (unread, muted)
+        }
+        _ => (0, false),
+    }
+}
+
+fn summarize_dialog(dialog: &grammers_client::peer::Dialog) -> (ChatSummary, DialogMeta) {
     let peer = dialog.peer();
     let id = chat_key(peer.id());
     let username = peer.username().map(ToOwned::to_owned);
@@ -2620,11 +2894,16 @@ fn summarize_dialog(dialog: &grammers_client::peer::Dialog) -> ChatSummary {
         &dialog.raw,
         tl::enums::Dialog::Dialog(d) if d.folder_id == Some(1)
     );
+    let (unread_count, muted) = dialog_unread_and_muted(&dialog.raw, now_unix() as i32);
 
     match peer {
         Peer::User(user) => {
             let saved = user.is_self();
-            ChatSummary {
+            let meta = DialogMeta {
+                is_bot: user.is_bot(),
+                is_contact: user.contact(),
+            };
+            let summary = ChatSummary {
                 id,
                 title: if saved {
                     "Saved Messages".into()
@@ -2640,7 +2919,10 @@ fn summarize_dialog(dialog: &grammers_client::peer::Dialog) -> ChatSummary {
                 forum: false,
                 created_by_me: saved,
                 archived,
-            }
+                unread_count,
+                muted,
+            };
+            (summary, meta)
         }
         Peer::Group(group) => {
             let (forum, created) = match &group.raw {
@@ -2649,7 +2931,7 @@ fn summarize_dialog(dialog: &grammers_client::peer::Dialog) -> ChatSummary {
                 tl::enums::Chat::Chat(chat) => (false, chat.creator),
                 _ => (false, false),
             };
-            ChatSummary {
+            let summary = ChatSummary {
                 id,
                 title: clean_title(group.title().unwrap_or(""), "Untitled group"),
                 username,
@@ -2657,26 +2939,39 @@ fn summarize_dialog(dialog: &grammers_client::peer::Dialog) -> ChatSummary {
                 forum,
                 created_by_me: created,
                 archived,
-            }
+                unread_count,
+                muted,
+            };
+            (summary, DialogMeta::default())
         }
-        Peer::Channel(channel) => ChatSummary {
-            id,
-            title: clean_title(channel.title(), "Untitled channel"),
-            username,
-            kind: ChatKind::Channel,
-            forum: channel.raw.forum,
-            created_by_me: channel.raw.creator,
-            archived,
-        },
-        Peer::Community(community) => ChatSummary {
-            id,
-            title: clean_title(community.title(), "Untitled group"),
-            username,
-            kind: ChatKind::Community,
-            forum: false,
-            created_by_me: community.raw.creator,
-            archived,
-        },
+        Peer::Channel(channel) => (
+            ChatSummary {
+                id,
+                title: clean_title(channel.title(), "Untitled channel"),
+                username,
+                kind: ChatKind::Channel,
+                forum: channel.raw.forum,
+                created_by_me: channel.raw.creator,
+                archived,
+                unread_count,
+                muted,
+            },
+            DialogMeta::default(),
+        ),
+        Peer::Community(community) => (
+            ChatSummary {
+                id,
+                title: clean_title(community.title(), "Untitled group"),
+                username,
+                kind: ChatKind::Community,
+                forum: false,
+                created_by_me: community.raw.creator,
+                archived,
+                unread_count,
+                muted,
+            },
+            DialogMeta::default(),
+        ),
     }
 }
 
@@ -2697,7 +2992,148 @@ fn text_with_entities_str(val: &tl::enums::TextWithEntities) -> &str {
     &inner.text
 }
 
-async fn gather_folders(client: &Client, chats: &[(ChatSummary, PeerRef)]) -> Vec<ChatFolder> {
+struct FolderFilterFlags<'a> {
+    title: &'a str,
+    emoticon: Option<&'a str>,
+    contacts: bool,
+    non_contacts: bool,
+    groups: bool,
+    broadcasts: bool,
+    bots: bool,
+    exclude_read: bool,
+    exclude_muted: bool,
+}
+
+fn classify_folder_icon(flags: &FolderFilterFlags<'_>) -> FolderIconKind {
+    if let Some(emo) = flags.emoticon {
+        let icon = match emo.trim() {
+            "\u{1F4AC}" | "\u{1F5E8}" => Some(FolderIconKind::Chats),
+            "\u{1F465}" | "\u{1F46B}" => Some(FolderIconKind::Groups),
+            "\u{1F4E2}" | "\u{1F4F0}" => Some(FolderIconKind::Channels),
+            "\u{1F916}" => Some(FolderIconKind::Bots),
+            "\u{1F464}" => Some(FolderIconKind::Contacts),
+            "\u{2705}" | "\u{1F514}" | "\u{1F4EB}" => Some(FolderIconKind::Unread),
+            "\u{1F4BC}" | "\u{1F4C1}" | "\u{1F4C2}" => Some(FolderIconKind::Work),
+            "\u{1F4DA}" | "\u{1F393}" | "\u{1F4D6}" => Some(FolderIconKind::Study),
+            "\u{2B50}" | "\u{1F31F}" | "\u{2764}" => Some(FolderIconKind::Star),
+            "\u{1F3E0}" => Some(FolderIconKind::Home),
+            "\u{1F3B5}" | "\u{1F3A7}" => Some(FolderIconKind::Music),
+            "\u{1F3AE}" => Some(FolderIconKind::Game),
+            _ => None,
+        };
+        if let Some(found) = icon {
+            return found;
+        }
+    }
+    let lower = flags.title.to_lowercase();
+    if lower.contains("unread") {
+        return FolderIconKind::Unread;
+    }
+    if lower.contains("bot") {
+        return FolderIconKind::Bots;
+    }
+    if lower.contains("course") || lower.contains("study") || lower.contains("learn") {
+        return FolderIconKind::Study;
+    }
+    if lower.contains("work") || lower.contains("job") || lower.contains("office") {
+        return FolderIconKind::Work;
+    }
+    if lower.contains("channel") || lower.contains("news") {
+        return FolderIconKind::Channels;
+    }
+    if lower.contains("group") || lower.contains("communit") {
+        return FolderIconKind::Groups;
+    }
+    if lower.contains("music") || lower.contains("audio") {
+        return FolderIconKind::Music;
+    }
+    if lower.contains("game") {
+        return FolderIconKind::Game;
+    }
+    if lower.contains("star") || lower.contains("fav") {
+        return FolderIconKind::Star;
+    }
+    if flags.exclude_read && flags.exclude_muted {
+        return FolderIconKind::Unmuted;
+    }
+    if flags.exclude_read {
+        return FolderIconKind::Unread;
+    }
+    if flags.bots && !flags.groups && !flags.broadcasts && !flags.contacts {
+        return FolderIconKind::Bots;
+    }
+    if flags.broadcasts && !flags.groups && !flags.contacts && !flags.bots {
+        return FolderIconKind::Channels;
+    }
+    if flags.groups && !flags.broadcasts && !flags.contacts && !flags.bots {
+        return FolderIconKind::Groups;
+    }
+    if flags.contacts && !flags.groups && !flags.broadcasts && !flags.bots && !flags.non_contacts {
+        return FolderIconKind::Contacts;
+    }
+    if flags.contacts || flags.non_contacts {
+        return FolderIconKind::Chats;
+    }
+    FolderIconKind::Custom
+}
+
+fn summarize_folder_unread(chat_ids: &[i64], chats: &[(ChatSummary, PeerRef)]) -> (u32, bool) {
+    let mut unread_total: u32 = 0;
+    let mut has_unmuted = false;
+    for (chat, _) in chats {
+        if chat.unread_count > 0 && chat_ids.contains(&chat.id) {
+            unread_total = unread_total.saturating_add(chat.unread_count);
+            if !chat.muted {
+                has_unmuted = true;
+            }
+        }
+    }
+    (unread_total, has_unmuted)
+}
+
+fn folder_matches_chat(
+    chat: &ChatSummary,
+    meta: DialogMeta,
+    f: &tl::types::DialogFilter,
+    included: &HashSet<i64>,
+    excluded: &HashSet<i64>,
+) -> bool {
+    if excluded.contains(&chat.id) {
+        return false;
+    }
+    if included.contains(&chat.id) {
+        return true;
+    }
+    let category = match chat.kind {
+        ChatKind::Group | ChatKind::Community => f.groups,
+        ChatKind::Channel => f.broadcasts,
+        ChatKind::Saved => f.contacts || f.non_contacts,
+        ChatKind::User => {
+            (f.bots && meta.is_bot)
+                || (f.contacts && !meta.is_bot && meta.is_contact)
+                || (f.non_contacts && !meta.is_bot && !meta.is_contact)
+        }
+    };
+    if !category {
+        return false;
+    }
+    if f.exclude_archived && chat.archived {
+        return false;
+    }
+    if f.exclude_read && chat.unread_count == 0 {
+        return false;
+    }
+    if f.exclude_muted && chat.muted {
+        return false;
+    }
+    true
+}
+
+async fn gather_folders(
+    client: &Client,
+    chats: &[(ChatSummary, PeerRef)],
+    meta_by_id: &HashMap<i64, DialogMeta>,
+) -> Vec<ChatFolder> {
     let Ok(response) = client
         .invoke(&tl::functions::messages::GetDialogFilters {})
         .await
@@ -2728,24 +3164,30 @@ async fn gather_folders(client: &Client, chats: &[(ChatSummary, PeerRef)]) -> Ve
 
                 let mut chat_ids = Vec::new();
                 for (chat, _) in chats {
-                    if excluded.contains(&chat.id) {
-                        continue;
-                    }
-                    let explicit = included.contains(&chat.id);
-                    let category = match chat.kind {
-                        ChatKind::Group | ChatKind::Community => f.groups,
-                        ChatKind::Channel => f.broadcasts,
-                        ChatKind::Saved => f.contacts || f.non_contacts,
-                        ChatKind::User => f.contacts || f.non_contacts,
-                    };
-                    if explicit || (category && !(f.exclude_archived && chat.archived)) {
+                    let meta = meta_by_id.get(&chat.id).copied().unwrap_or_default();
+                    if folder_matches_chat(chat, meta, &f, &included, &excluded) {
                         chat_ids.push(chat.id);
                     }
                 }
+                let icon = classify_folder_icon(&FolderFilterFlags {
+                    title: &title,
+                    emoticon: f.emoticon.as_deref(),
+                    contacts: f.contacts,
+                    non_contacts: f.non_contacts,
+                    groups: f.groups,
+                    broadcasts: f.broadcasts,
+                    bots: f.bots,
+                    exclude_read: f.exclude_read,
+                    exclude_muted: f.exclude_muted,
+                });
+                let (unread_count, has_unmuted_unread) = summarize_folder_unread(&chat_ids, chats);
                 folders.push(ChatFolder {
                     id: f.id,
                     title,
                     chat_ids,
+                    icon,
+                    unread_count,
+                    has_unmuted_unread,
                 });
             }
             tl::enums::DialogFilter::Chatlist(c) => {
@@ -2759,20 +3201,243 @@ async fn gather_folders(client: &Client, chats: &[(ChatSummary, PeerRef)]) -> Ve
                     .chain(c.include_peers.iter())
                     .filter_map(input_peer_to_chat_key)
                     .collect();
-                let chat_ids = chats
+                let chat_ids: Vec<i64> = chats
                     .iter()
                     .filter(|(chat, _)| included.contains(&chat.id))
                     .map(|(chat, _)| chat.id)
                     .collect();
+                let icon = classify_folder_icon(&FolderFilterFlags {
+                    title: &title,
+                    emoticon: c.emoticon.as_deref(),
+                    contacts: false,
+                    non_contacts: false,
+                    groups: true,
+                    broadcasts: true,
+                    bots: false,
+                    exclude_read: false,
+                    exclude_muted: false,
+                });
+                let (unread_count, has_unmuted_unread) = summarize_folder_unread(&chat_ids, chats);
                 folders.push(ChatFolder {
                     id: c.id,
                     title,
                     chat_ids,
+                    icon,
+                    unread_count,
+                    has_unmuted_unread,
                 });
             }
         }
     }
     folders
+}
+
+fn format_user_status(status: Option<&tl::enums::UserStatus>, is_bot: bool) -> (bool, String) {
+    if is_bot {
+        return (false, "Bot".into());
+    }
+    match status {
+        Some(tl::enums::UserStatus::Online(_)) => (true, "Online".into()),
+        Some(tl::enums::UserStatus::Recently(_)) => (false, "Last seen recently".into()),
+        Some(tl::enums::UserStatus::LastWeek(_)) => (false, "Last seen within a week".into()),
+        Some(tl::enums::UserStatus::LastMonth(_)) => (false, "Last seen within a month".into()),
+        Some(tl::enums::UserStatus::Offline(o)) => {
+            let age = (now_unix() as i64).saturating_sub(o.was_online as i64);
+            let label = if age < 3600 {
+                let mins = (age / 60).max(1);
+                format!("Last seen {mins}m ago")
+            } else if age < 86_400 {
+                format!("Last seen {}h ago", age / 3600)
+            } else {
+                format!("Last seen {}d ago", age / 86_400)
+            };
+            (false, label)
+        }
+        Some(tl::enums::UserStatus::Empty) | None => (false, "Telegram contact".into()),
+    }
+}
+
+fn contact_from_tl_user(u: &tl::types::User) -> Option<ContactSummary> {
+    if u.deleted || u.is_self {
+        return None;
+    }
+    let peer_id = PeerId::user(u.id)?;
+    let first = u.first_name.as_deref().unwrap_or("");
+    let last = u.last_name.as_deref().unwrap_or("");
+    let combined = format!("{first} {last}").trim().to_string();
+    let username = u
+        .username
+        .as_deref()
+        .map(clean_display_text)
+        .filter(|s| !s.is_empty());
+    let name = clean_display_text(&combined);
+    let name = if !name.is_empty() {
+        name
+    } else if let Some(handle) = &username {
+        format!("@{handle}")
+    } else {
+        "Telegram user".into()
+    };
+    let phone = u
+        .phone
+        .as_deref()
+        .map(clean_display_text)
+        .filter(|s| !s.is_empty());
+    let (online, status_text) = format_user_status(u.status.as_ref(), u.bot);
+    Some(ContactSummary {
+        id: chat_key(peer_id),
+        name,
+        username,
+        phone,
+        is_mutual: u.mutual_contact,
+        is_bot: u.bot,
+        online,
+        status_text,
+    })
+}
+
+async fn gather_contacts(client: &Client) -> Result<Vec<(ContactSummary, PeerRef)>, String> {
+    let response = client
+        .invoke(&tl::functions::contacts::GetContacts { hash: 0 })
+        .await
+        .map_err(|error| format!("Could not load contacts: {error}"))?;
+    let tl::enums::contacts::Contacts::Contacts(data) = response else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::with_capacity(data.users.len());
+    for raw_user in data.users {
+        let tl::enums::User::User(ref u) = raw_user else {
+            continue;
+        };
+        let Some(summary) = contact_from_tl_user(u) else {
+            continue;
+        };
+        if let Ok(Some(peer_ref)) = User::from_raw(client, raw_user).to_ref().await {
+            entries.push((summary, peer_ref));
+        }
+    }
+    entries.sort_by(|(a, _), (b, _)| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+fn call_from_service_message(
+    msg: &tl::types::MessageService,
+    users_by_id: &HashMap<i64, (String, Option<String>)>,
+) -> Option<CallSummary> {
+    let tl::enums::MessageAction::PhoneCall(call) = &msg.action else {
+        return None;
+    };
+    let raw_user_id = match &msg.peer_id {
+        tl::enums::Peer::User(u) => u.user_id,
+        _ => return None,
+    };
+    let peer_id = PeerId::user(raw_user_id).map(chat_key)?;
+    let (peer_name, username) = users_by_id
+        .get(&raw_user_id)
+        .cloned()
+        .unwrap_or_else(|| ("Telegram call".into(), None));
+    let direction = match call.reason {
+        Some(tl::enums::PhoneCallDiscardReason::Missed) if !msg.out => CallDirection::Missed,
+        Some(tl::enums::PhoneCallDiscardReason::Busy) if !msg.out => CallDirection::Missed,
+        _ if msg.out => CallDirection::Outgoing,
+        _ => CallDirection::Incoming,
+    };
+    Some(CallSummary {
+        message_id: msg.id,
+        peer_id,
+        peer_name,
+        username,
+        video: call.video,
+        direction,
+        duration_secs: call.duration.and_then(|d| u32::try_from(d).ok()),
+        date_unix: i64::from(msg.date),
+    })
+}
+
+fn call_user_display(u: &tl::types::User) -> Option<(String, Option<String>)> {
+    if u.is_self {
+        return None;
+    }
+    if u.deleted {
+        return Some(("Deleted Account".into(), None));
+    }
+    let first = u.first_name.as_deref().unwrap_or("");
+    let last = u.last_name.as_deref().unwrap_or("");
+    let combined = format!("{first} {last}").trim().to_string();
+    let username = u
+        .username
+        .as_deref()
+        .map(clean_display_text)
+        .filter(|s| !s.is_empty());
+    let name = clean_display_text(&combined);
+    let name = if !name.is_empty() {
+        name
+    } else if let Some(handle) = &username {
+        format!("@{handle}")
+    } else {
+        "Telegram user".into()
+    };
+    Some((name, username))
+}
+
+async fn gather_calls(client: &Client) -> Result<(Vec<CallSummary>, Vec<(i64, PeerRef)>), String> {
+    let req = tl::functions::messages::SearchGlobal {
+        broadcasts_only: false,
+        groups_only: false,
+        users_only: false,
+        folder_id: None,
+        community: None,
+        q: String::new(),
+        filter: tl::enums::MessagesFilter::InputMessagesFilterPhoneCalls(
+            tl::types::InputMessagesFilterPhoneCalls { missed: false },
+        ),
+        min_date: 0,
+        max_date: 0,
+        offset_rate: 0,
+        offset_peer: tl::enums::InputPeer::Empty,
+        offset_id: 0,
+        limit: 50,
+    };
+    let response = client
+        .invoke(&req)
+        .await
+        .map_err(|error| format!("Could not load call log: {error}"))?;
+    let (messages, users) = match response {
+        tl::enums::messages::Messages::Messages(m) => (m.messages, m.users),
+        tl::enums::messages::Messages::Slice(m) => (m.messages, m.users),
+        tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, m.users),
+        tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new()),
+    };
+    let mut users_by_id = HashMap::with_capacity(users.len());
+    let mut call_refs = Vec::with_capacity(users.len());
+    for raw_user in users {
+        if let tl::enums::User::User(ref u) = raw_user {
+            if let Some(display) = call_user_display(u) {
+                users_by_id.insert(u.id, display);
+            }
+            if !u.deleted
+                && !u.is_self
+                && let Some(pid) = PeerId::user(u.id)
+                && let Ok(Some(peer_ref)) = User::from_raw(client, raw_user).to_ref().await
+            {
+                call_refs.push((chat_key(pid), peer_ref));
+            }
+        }
+    }
+    let mut calls = Vec::new();
+    for raw_msg in messages {
+        if let tl::enums::Message::Service(m) = raw_msg
+            && let Some(entry) = call_from_service_message(&m, &users_by_id)
+        {
+            calls.push(entry);
+        }
+    }
+    calls.sort_by_key(|a| std::cmp::Reverse(a.date_unix));
+    Ok((calls, call_refs))
 }
 
 // The arguments describe one paginated Telegram request; splitting them into a
@@ -3630,5 +4295,277 @@ mod tests {
         let dirty = "Hello\x00\x1B[31m\u{E0041}\u{202E}\nWorld\t!";
         let cleaned = clamp_caption(dirty.into());
         assert_eq!(cleaned, "Hello[31m\nWorld\t!");
+    }
+
+    #[test]
+    fn classify_folder_icon_matches_emoticon_flags_and_titles() {
+        assert_eq!(
+            classify_folder_icon(&FolderFilterFlags {
+                title: "Courses",
+                emoticon: None,
+                contacts: false,
+                non_contacts: false,
+                groups: false,
+                broadcasts: false,
+                bots: false,
+                exclude_read: false,
+                exclude_muted: false,
+            }),
+            FolderIconKind::Study
+        );
+        assert_eq!(
+            classify_folder_icon(&FolderFilterFlags {
+                title: "Channels",
+                emoticon: Some("\u{1F4E2}"),
+                contacts: false,
+                non_contacts: false,
+                groups: false,
+                broadcasts: true,
+                bots: false,
+                exclude_read: false,
+                exclude_muted: false,
+            }),
+            FolderIconKind::Channels
+        );
+        assert_eq!(
+            classify_folder_icon(&FolderFilterFlags {
+                title: "Personal",
+                emoticon: None,
+                contacts: false,
+                non_contacts: false,
+                groups: false,
+                broadcasts: false,
+                bots: false,
+                exclude_read: true,
+                exclude_muted: false,
+            }),
+            FolderIconKind::Unread
+        );
+    }
+
+    #[test]
+    fn contact_from_tl_user_filters_self_deleted_and_sanitizes_fields() {
+        let base = tl::types::User {
+            is_self: false,
+            contact: true,
+            mutual_contact: true,
+            deleted: false,
+            bot: false,
+            bot_chat_history: false,
+            bot_nochats: false,
+            verified: false,
+            restricted: false,
+            min: false,
+            bot_inline_geo: false,
+            support: false,
+            scam: false,
+            apply_min_photo: false,
+            fake: false,
+            bot_attach_menu: false,
+            premium: false,
+            attach_menu_enabled: false,
+            bot_can_edit: false,
+            close_friend: false,
+            stories_hidden: false,
+            stories_unavailable: false,
+            contact_require_premium: false,
+            bot_business: false,
+            bot_has_main_app: false,
+            bot_forum_view: false,
+            bot_forum_can_manage_topics: false,
+            bot_can_manage_bots: false,
+            bot_guestchat: false,
+            bot_guard: false,
+            bot_forum_sidebar: false,
+            id: 42,
+            access_hash: Some(777),
+            first_name: Some("Ada\u{202E}".into()),
+            last_name: Some("Lovelace".into()),
+            username: Some("ada".into()),
+            phone: Some("15550101".into()),
+            photo: None,
+            status: Some(tl::enums::UserStatus::Online(tl::types::UserStatusOnline {
+                expires: i32::MAX,
+            })),
+            bot_info_version: None,
+            restriction_reason: None,
+            bot_inline_placeholder: None,
+            lang_code: None,
+            emoji_status: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            bot_active_users: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_community_id: None,
+        };
+        let contact = contact_from_tl_user(&base).unwrap();
+        assert_eq!(contact.name, "Ada Lovelace");
+        assert_eq!(contact.username.as_deref(), Some("ada"));
+        assert!(contact.online);
+        assert_eq!(contact.status_text, "Online");
+
+        let mut deleted = base.clone();
+        deleted.deleted = true;
+        assert!(contact_from_tl_user(&deleted).is_none());
+
+        let mut self_user = base;
+        self_user.is_self = true;
+        assert!(contact_from_tl_user(&self_user).is_none());
+    }
+
+    #[test]
+    fn call_from_service_message_maps_directions_and_video() {
+        let mut users = HashMap::new();
+        users.insert(7, ("Grace Hopper".into(), Some("grace".into())));
+
+        let missed = tl::types::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post: false,
+            legacy: false,
+            id: 100,
+            from_id: None,
+            peer_id: tl::enums::Peer::User(tl::types::PeerUser { user_id: 7 }),
+            saved_peer_id: None,
+            reply_to: None,
+            date: 1_700_000_000,
+            action: tl::enums::MessageAction::PhoneCall(tl::types::MessageActionPhoneCall {
+                video: true,
+                call_id: 99,
+                reason: Some(tl::enums::PhoneCallDiscardReason::Missed),
+                duration: None,
+            }),
+            reactions: None,
+            ttl_period: None,
+        };
+        let parsed = call_from_service_message(&missed, &users).unwrap();
+        assert_eq!(parsed.peer_name, "Grace Hopper");
+        assert_eq!(parsed.direction, CallDirection::Missed);
+        assert!(parsed.video);
+        assert_eq!(parsed.duration_secs, None);
+
+        let outgoing = tl::types::MessageService {
+            out: true,
+            action: tl::enums::MessageAction::PhoneCall(tl::types::MessageActionPhoneCall {
+                video: false,
+                call_id: 100,
+                reason: Some(tl::enums::PhoneCallDiscardReason::Hangup),
+                duration: Some(125),
+            }),
+            ..missed
+        };
+        let parsed_out = call_from_service_message(&outgoing, &users).unwrap();
+        assert_eq!(parsed_out.direction, CallDirection::Outgoing);
+        assert!(!parsed_out.video);
+        assert_eq!(parsed_out.duration_secs, Some(125));
+    }
+
+    #[test]
+    fn folder_matches_chat_enforces_exclusions_and_bot_flags() {
+        let unread_group = ChatSummary {
+            id: 1,
+            title: "Active".into(),
+            username: None,
+            kind: ChatKind::Group,
+            forum: false,
+            created_by_me: false,
+            archived: false,
+            unread_count: 3,
+            muted: false,
+        };
+        let muted_unread_group = ChatSummary {
+            id: 2,
+            muted: true,
+            ..unread_group.clone()
+        };
+        let read_group = ChatSummary {
+            id: 3,
+            unread_count: 0,
+            ..unread_group.clone()
+        };
+        let bot_user = ChatSummary {
+            id: 4,
+            title: "BotFather".into(),
+            username: Some("BotFather".into()),
+            kind: ChatKind::User,
+            forum: false,
+            created_by_me: false,
+            archived: false,
+            unread_count: 1,
+            muted: false,
+        };
+
+        let filter = tl::types::DialogFilter {
+            contacts: false,
+            non_contacts: false,
+            groups: true,
+            broadcasts: false,
+            bots: true,
+            exclude_muted: true,
+            exclude_read: true,
+            exclude_archived: true,
+            title_noanimate: false,
+            id: 10,
+            title: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                text: "Active".into(),
+                entities: Vec::new(),
+            }),
+            emoticon: None,
+            color: None,
+            pinned_peers: Vec::new(),
+            include_peers: Vec::new(),
+            exclude_peers: Vec::new(),
+        };
+        let included = HashSet::from([3]);
+        let excluded = HashSet::new();
+
+        assert!(folder_matches_chat(
+            &unread_group,
+            DialogMeta::default(),
+            &filter,
+            &included,
+            &excluded
+        ));
+        assert!(!folder_matches_chat(
+            &muted_unread_group,
+            DialogMeta::default(),
+            &filter,
+            &included,
+            &excluded
+        ));
+        // Explicitly included chats bypass category exclusions unless in exclude_peers.
+        assert!(folder_matches_chat(
+            &read_group,
+            DialogMeta::default(),
+            &filter,
+            &included,
+            &excluded
+        ));
+        assert!(folder_matches_chat(
+            &bot_user,
+            DialogMeta {
+                is_bot: true,
+                is_contact: false
+            },
+            &filter,
+            &HashSet::new(),
+            &excluded
+        ));
+        assert!(!folder_matches_chat(
+            &bot_user,
+            DialogMeta {
+                is_bot: false,
+                is_contact: true
+            },
+            &filter,
+            &HashSet::new(),
+            &excluded
+        ));
     }
 }

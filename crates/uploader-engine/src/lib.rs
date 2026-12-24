@@ -19,15 +19,18 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-pub use config::{ApiConfig, AppPaths, InstanceLock, UiPrefs, read_json, write_json_atomic};
+pub use config::{
+    ApiConfig, AppPaths, InstanceLock, PersistedBackdrop, UiPrefs, read_json, write_json_atomic,
+};
 pub use engine::EngineHandle;
 pub use natural::{compare_names, sort_paths};
 pub use path_safety::{clean_display_text, ensure_safe_local_directory, is_safe_local_directory};
 pub use types::{
-    AccountInfo, AudioFormat, AuthState, ChatFileFilter, ChatFolder, ChatKind, ChatSummary,
-    DownloadItem, DownloadStatus, EngineCommand, EngineSnapshot, ImageFormat, ItemStatus,
-    NewChatKind, ParseMode, RemoteFileSummary, TopicSummary, UploadItem, UploadMode,
-    UploadSettings, VideoFormat, format_bytes, format_eta, format_speed, now_unix,
+    AccountInfo, AudioFormat, AuthState, CallDirection, CallSummary, ChatFileFilter, ChatFolder,
+    ChatKind, ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand,
+    EngineSnapshot, FolderIconKind, ImageFormat, ItemStatus, NewChatKind, ParseMode,
+    RemoteFileSummary, TopicSummary, UploadItem, UploadMode, UploadSettings, VideoFormat,
+    format_bytes, format_eta, format_speed, now_unix,
 };
 pub use uploader_media::MediaKind;
 

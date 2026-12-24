@@ -1,30 +1,72 @@
-//! Backdrop beneath the egui UI.
-//!
-//! The signed-in workspace uses a continuous, opaque canvas divided by thin lines,
-//! without floating slabs. The sign-in card still uses liquid-rust over a tinted wallpaper.
+//! Dual-layer Liquid Glass renderer for Windows 11:
+//! - GPU refraction, frost pyramid, chromatic dispersion, specular rim, and spring lenses via `liquid-rust`
+//! - Native Windows 11 DWM Acrylic / Mica backdrop compositing underneath the transparent swapchain.
 #![forbid(unsafe_code)]
 
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use liquid_rust::{
-    Appearance, Frame, Glass as LiquidGlass, Material, Rect as GlassRect, Renderer, Scene, Shape,
+    Appearance, Color, Frame, Glass as LiquidGlass, Material, Rect as GlassRect, Renderer, Scene,
+    Shape, Spring, Vec2,
 };
+use uploader_win_glass::WinBackdrop;
 
 use crate::theme::ThemeMode;
 
-/// Corner radius of the login card's glass, matching the egui frame.
 const LOGIN_RADIUS: f32 = 18.0;
-/// Cap on the backdrop's pixel budget. The glass is soft and the wallpaper is smooth,
-/// so rendering below native resolution is invisible while keeping window resizes cheap.
+const WORKSPACE_PANEL_RADIUS: f32 = 18.0;
+const WORKSPACE_CARD_RADIUS: f32 = 16.0;
+const FOLDER_PILL_RADIUS: f32 = 14.0;
+/// Cap on the backdrop's pixel budget so resizing stays fast even at 4K.
 const MAX_BACKDROP_PIXELS: u64 = 2_200_000;
+const MAX_WORKSPACE_CARDS: usize = 8;
 
-/// Last laid-out sign-in card, in points. Signed-in panes use a flat canvas, not glass.
+/// Last laid-out sign-in card, in points.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoginLayout {
     pub card: Option<egui::Rect>,
 }
 
-/// Owns the optional wgpu backdrop. Does nothing when eframe runs without wgpu.
+/// Last laid-out signed-in Liquid Glass regions, in points.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceGlassLayout {
+    pub sidebar_panel: Option<egui::Rect>,
+    pub inspector_panel: Option<egui::Rect>,
+    pub folder_active_pill: Option<egui::Rect>,
+    pub search_pill: Option<egui::Rect>,
+    pub tab_capsule: Option<egui::Rect>,
+    pub tab_active_pill: Option<egui::Rect>,
+    pub status_pill: Option<egui::Rect>,
+    pub workspace_cards: Vec<egui::Rect>,
+}
+
+#[derive(Clone, Copy)]
+enum SlabShape {
+    Rounded(f32),
+    Capsule,
+}
+
+#[derive(Clone, Copy)]
+enum SlabStyle {
+    RegularPanel,
+    CardPanel,
+    ClearBar,
+    ActiveTint {
+        color: Color,
+        frost: f32,
+        refraction: f32,
+        depth: f32,
+        spring_glide: bool,
+    },
+}
+
+#[derive(Default)]
+struct ManagedSlab {
+    id: Option<liquid_rust::GlassId>,
+    frame: Option<GlassRect>,
+}
+
+/// Owns the optional wgpu Liquid Glass scene. Falls back gracefully if eframe runs without wgpu.
 pub struct GlassBackdrop {
     render_state: Option<RenderState>,
     inner: Option<Inner>,
@@ -36,8 +78,17 @@ struct Inner {
     renderer: Renderer,
     scene: Scene,
 
-    login: Option<liquid_rust::GlassId>,
-    login_frame: Option<GlassRect>,
+    login: ManagedSlab,
+    sidebar_panel: ManagedSlab,
+    inspector_panel: ManagedSlab,
+    folder_active_pill: ManagedSlab,
+    search_pill: ManagedSlab,
+    tab_capsule: ManagedSlab,
+    tab_active_pill: ManagedSlab,
+    status_pill: ManagedSlab,
+    workspace_cards: Vec<ManagedSlab>,
+
+    pointer_was_down: bool,
 
     content: eframe::wgpu::Texture,
     content_view: eframe::wgpu::TextureView,
@@ -62,48 +113,35 @@ impl GlassBackdrop {
         }
     }
 
-    /// Fills the paint slot reserved by Self::reserve this frame.
-    ///
-    /// The root UI (and therefore every panel and widget) is painted into the
-    /// background layer. Painting the backdrop afterwards would put the opaque
-    /// wallpaper on top of the whole interface, so a placeholder is reserved
-    /// before the layout runs and replaced with either the sign-in glass image
-    /// or the flat workspace canvas once the frame's layout is known.
+    /// Reserves a bottom-layer paint slot filled once this frame's glass layout is known.
     pub fn reserve(ctx: &egui::Context) -> egui::layers::ShapeIdx {
         ctx.layer_painter(egui::LayerId::background())
             .add(egui::Shape::Noop)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         ctx: &egui::Context,
         theme: ThemeMode,
+        backdrop: WinBackdrop,
         authenticated: bool,
-        layout: &LoginLayout,
+        login_layout: &LoginLayout,
+        workspace_layout: &WorkspaceGlassLayout,
         slot: egui::layers::ShapeIdx,
     ) {
         let painter = ctx.layer_painter(egui::LayerId::background());
-        if authenticated {
-            // One continuous canvas across the workspace. Clear the slot so switching from
-            // sign-in also drops any slab previously rendered behind the card.
-            painter.set(
-                slot,
-                egui::Shape::rect_filled(
-                    ctx.content_rect(),
-                    egui::CornerRadius::ZERO,
-                    theme.palette().bg,
-                ),
-            );
-            return;
-        }
+        let composite_alpha = backdrop_composite_alpha(backdrop, authenticated);
+
         let Some(rs) = self.render_state.clone() else {
+            let fallback = if backdrop == WinBackdrop::None {
+                theme.palette().bg
+            } else {
+                egui::Color32::TRANSPARENT
+            };
             painter.set(
                 slot,
-                egui::Shape::rect_filled(
-                    ctx.content_rect(),
-                    egui::CornerRadius::ZERO,
-                    theme.palette().bg,
-                ),
+                egui::Shape::rect_filled(ctx.content_rect(), egui::CornerRadius::ZERO, fallback),
             );
             return;
         };
@@ -137,23 +175,54 @@ impl GlassBackdrop {
 
         inner.scene.appearance = Appearance {
             dark: theme == ThemeMode::Dark,
-            transparency: 0.5,
+            transparency: if authenticated {
+                if theme == ThemeMode::Dark { 0.56 } else { 0.40 }
+            } else {
+                0.48
+            },
             reduce_transparency: false,
-            increase_contrast: true,
-            reduce_motion: true,
+            increase_contrast: false,
+            reduce_motion: false,
             adapt_to_content: false,
         };
-        let layout_changed = inner.sync_layout(layout, screen);
-        inner.tick_and_render(ctx, layout_changed);
+        inner.scene.glass_on_glass = authenticated;
+
+        let pointer_changed = inner.sync_pointer(ctx, authenticated);
+        let layout_changed = if authenticated {
+            inner.sync_workspace_layout(workspace_layout, theme)
+        } else {
+            inner.sync_login_layout(login_layout, screen)
+        };
+        inner.tick_and_render(ctx, layout_changed || pointer_changed);
         painter.set(
             slot,
             egui::Shape::image(
                 inner.texture_id,
                 screen,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
+                egui::Color32::from_white_alpha(composite_alpha),
             ),
         );
+    }
+}
+
+pub(crate) fn backdrop_composite_alpha(backdrop: WinBackdrop, authenticated: bool) -> u8 {
+    match backdrop {
+        WinBackdrop::None => 255,
+        WinBackdrop::Acrylic => {
+            if authenticated {
+                156
+            } else {
+                182
+            }
+        }
+        WinBackdrop::Mica | WinBackdrop::TabbedMica => {
+            if authenticated {
+                172
+            } else {
+                196
+            }
+        }
     }
 }
 
@@ -192,16 +261,24 @@ impl Inner {
         );
 
         let mut scene = Scene::new();
-        scene.physics = false;
-        scene.glass_on_glass = false;
+        scene.physics = true;
+        scene.glass_on_glass = true;
 
         let mut inner = Self {
             device: rs.device.clone(),
             queue: rs.queue.clone(),
             renderer: Renderer::new(&rs.device, eframe::wgpu::TextureFormat::Rgba8UnormSrgb),
             scene,
-            login: None,
-            login_frame: None,
+            login: ManagedSlab::default(),
+            sidebar_panel: ManagedSlab::default(),
+            inspector_panel: ManagedSlab::default(),
+            folder_active_pill: ManagedSlab::default(),
+            search_pill: ManagedSlab::default(),
+            tab_capsule: ManagedSlab::default(),
+            tab_active_pill: ManagedSlab::default(),
+            status_pill: ManagedSlab::default(),
+            workspace_cards: Vec::new(),
+            pointer_was_down: false,
             content,
             content_view,
             target,
@@ -276,18 +353,182 @@ impl Inner {
         self.content_changed = true;
     }
 
-    /// Reconciles the sign-in card with this frame's layout. The workspace is never
-    /// represented in this scene, so resizing or collapsing its panes adds no slabs.
-    fn sync_layout(&mut self, layout: &LoginLayout, screen: egui::Rect) -> bool {
+    fn sync_pointer(&mut self, ctx: &egui::Context, authenticated: bool) -> bool {
+        if !authenticated {
+            if self.pointer_was_down {
+                self.scene.pointer_up();
+                self.pointer_was_down = false;
+                return true;
+            }
+            return false;
+        }
+        let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        let mut changed = false;
+        if let Some(p) = pos {
+            let vp = Vec2::new(p.x, p.y);
+            if down && !self.pointer_was_down {
+                if self.scene.pointer_down(vp).is_some() {
+                    changed = true;
+                }
+                self.pointer_was_down = true;
+            } else if down && self.pointer_was_down {
+                self.scene.pointer_move(vp);
+            } else if !down && self.pointer_was_down {
+                self.scene.pointer_up();
+                self.pointer_was_down = false;
+                changed = true;
+            }
+        } else if self.pointer_was_down {
+            self.scene.pointer_up();
+            self.pointer_was_down = false;
+            changed = true;
+        }
+        changed
+    }
+
+    fn clear_workspace_slabs(&mut self) -> bool {
+        let mut changed = false;
+        changed |= clear_slab(&mut self.scene, &mut self.sidebar_panel);
+        changed |= clear_slab(&mut self.scene, &mut self.inspector_panel);
+        changed |= clear_slab(&mut self.scene, &mut self.folder_active_pill);
+        changed |= clear_slab(&mut self.scene, &mut self.search_pill);
+        changed |= clear_slab(&mut self.scene, &mut self.tab_capsule);
+        changed |= clear_slab(&mut self.scene, &mut self.tab_active_pill);
+        changed |= clear_slab(&mut self.scene, &mut self.status_pill);
+        for slab in &mut self.workspace_cards {
+            changed |= clear_slab(&mut self.scene, slab);
+        }
+        self.workspace_cards.clear();
+        changed
+    }
+
+    fn sync_login_layout(&mut self, layout: &LoginLayout, screen: egui::Rect) -> bool {
+        let mut changed = self.clear_workspace_slabs();
         let login = Some(layout.card.unwrap_or_else(|| default_login_card(screen)));
-        sync_slab(
+        changed |= sync_slab(
             &mut self.scene,
             &mut self.login,
-            &mut self.login_frame,
             login,
-            0.0,
-            LOGIN_RADIUS,
-        )
+            SlabShape::Rounded(LOGIN_RADIUS),
+            SlabStyle::RegularPanel,
+            0,
+            false,
+        );
+        changed
+    }
+
+    fn sync_workspace_layout(&mut self, layout: &WorkspaceGlassLayout, theme: ThemeMode) -> bool {
+        let mut changed = clear_slab(&mut self.scene, &mut self.login);
+        let dark = theme == ThemeMode::Dark;
+        let accent = Color::hex(if dark { 0x30C45D } else { 0x209C44 }).with_alpha(if dark {
+            0.28
+        } else {
+            0.20
+        });
+        let folder_tint = Color::hex(if dark { 0x30C45D } else { 0x209C44 }).with_alpha(if dark {
+            0.22
+        } else {
+            0.15
+        });
+
+        changed |= sync_slab(
+            &mut self.scene,
+            &mut self.sidebar_panel,
+            layout.sidebar_panel,
+            SlabShape::Rounded(WORKSPACE_PANEL_RADIUS),
+            SlabStyle::RegularPanel,
+            0,
+            true,
+        );
+        changed |= sync_slab(
+            &mut self.scene,
+            &mut self.inspector_panel,
+            layout.inspector_panel,
+            SlabShape::Rounded(WORKSPACE_PANEL_RADIUS),
+            SlabStyle::RegularPanel,
+            0,
+            false,
+        );
+        changed |= sync_slab(
+            &mut self.scene,
+            &mut self.folder_active_pill,
+            layout.folder_active_pill,
+            SlabShape::Rounded(FOLDER_PILL_RADIUS),
+            SlabStyle::ActiveTint {
+                color: folder_tint,
+                frost: 5.0,
+                refraction: 0.78,
+                depth: 26.0,
+                spring_glide: true,
+            },
+            1,
+            true,
+        );
+        changed |= sync_slab(
+            &mut self.scene,
+            &mut self.search_pill,
+            layout.search_pill,
+            SlabShape::Capsule,
+            SlabStyle::ClearBar,
+            1,
+            true,
+        );
+        changed |= sync_slab(
+            &mut self.scene,
+            &mut self.tab_capsule,
+            layout.tab_capsule,
+            SlabShape::Capsule,
+            SlabStyle::ClearBar,
+            1,
+            true,
+        );
+        changed |= sync_slab(
+            &mut self.scene,
+            &mut self.tab_active_pill,
+            layout.tab_active_pill,
+            SlabShape::Capsule,
+            SlabStyle::ActiveTint {
+                color: accent,
+                frost: 2.5,
+                refraction: 0.85,
+                depth: 22.0,
+                spring_glide: true,
+            },
+            2,
+            true,
+        );
+        changed |= sync_slab(
+            &mut self.scene,
+            &mut self.status_pill,
+            layout.status_pill,
+            SlabShape::Capsule,
+            SlabStyle::ClearBar,
+            1,
+            true,
+        );
+
+        let cards = &layout.workspace_cards;
+        let count = cards.len().min(MAX_WORKSPACE_CARDS);
+        while self.workspace_cards.len() < count {
+            self.workspace_cards.push(ManagedSlab::default());
+        }
+        for idx in 0..self.workspace_cards.len() {
+            let rect = if idx < count { Some(cards[idx]) } else { None };
+            changed |= sync_slab(
+                &mut self.scene,
+                &mut self.workspace_cards[idx],
+                rect,
+                SlabShape::Rounded(WORKSPACE_CARD_RADIUS),
+                SlabStyle::CardPanel,
+                0,
+                false,
+            );
+        }
+        if self.workspace_cards.len() > count {
+            self.workspace_cards.truncate(count);
+        }
+
+        changed
     }
 
     fn tick_and_render(&mut self, ctx: &egui::Context, layout_changed: bool) {
@@ -296,8 +537,6 @@ impl Inner {
             self.dirty = true;
             ctx.request_repaint();
         }
-        // A layout change must always re-render even though the physics system is
-        // disabled: otherwise the glass keeps the outlines of the previous size.
         if !self.dirty && !layout_changed {
             return;
         }
@@ -345,35 +584,94 @@ impl Inner {
     }
 }
 
-/// Adds, moves or removes one glass slab; `true` when the scene changed.
+fn clear_slab(scene: &mut Scene, slab: &mut ManagedSlab) -> bool {
+    let changed = slab.id.is_some() || slab.frame.is_some();
+    if let Some(id) = slab.id.take() {
+        scene.remove(id);
+    }
+    slab.frame = None;
+    changed
+}
+
+fn material_for_style(style: SlabStyle) -> Material {
+    match style {
+        SlabStyle::RegularPanel => Material {
+            frost: 10.5,
+            refraction: 0.94,
+            depth: 44.0,
+            dispersion: 0.28,
+            specular: 0.48,
+            splay: 0.30,
+            rim: 0.22,
+            hairline: 0.16,
+            ..Material::regular()
+        },
+        SlabStyle::CardPanel => Material {
+            frost: 9.5,
+            refraction: 0.84,
+            depth: 38.0,
+            dispersion: 0.24,
+            specular: 0.42,
+            splay: 0.26,
+            rim: 0.18,
+            hairline: 0.14,
+            shadow: liquid_rust::Shadow {
+                offset_y: 8.0,
+                blur: 18.0,
+                opacity: 0.045,
+            },
+            ..Material::regular()
+        },
+        SlabStyle::ClearBar => Material {
+            frost: 5.5,
+            refraction: 0.90,
+            depth: 30.0,
+            dispersion: 0.28,
+            specular: 0.44,
+            splay: 0.28,
+            rim: 0.18,
+            hairline: 0.22,
+            ..Material::clear_bar()
+        },
+        SlabStyle::ActiveTint {
+            color,
+            frost,
+            refraction,
+            depth,
+            ..
+        } => Material {
+            frost,
+            refraction,
+            depth,
+            dispersion: 0.32,
+            specular: 0.56,
+            splay: 0.34,
+            rim: 0.24,
+            hairline: 0.22,
+            ..Material::tinted(color)
+        },
+    }
+}
+
 fn sync_slab(
     scene: &mut Scene,
-    id: &mut Option<liquid_rust::GlassId>,
-    current: &mut Option<GlassRect>,
+    slab: &mut ManagedSlab,
     rect: Option<egui::Rect>,
-    inset: f32,
-    radius: f32,
+    shape: SlabShape,
+    style: SlabStyle,
+    z: i32,
+    interactive: bool,
 ) -> bool {
     let Some(rect) = rect else {
-        let changed = id.is_some() || current.is_some();
-        if let Some(id) = id.take() {
-            scene.remove(id);
-        }
-        *current = None;
-        return changed;
+        return clear_slab(scene, slab);
     };
-    let width = (rect.width() - inset * 2.0).max(2.0);
-    let height = (rect.height() - inset * 2.0).max(2.0);
+    let width = rect.width().max(2.0);
+    let height = rect.height().max(2.0);
     if width < 6.0 || height < 6.0 {
-        let changed = id.is_some() || current.is_some();
-        if let Some(id) = id.take() {
-            scene.remove(id);
-        }
-        *current = None;
-        return changed;
+        return clear_slab(scene, slab);
     }
-    let frame = GlassRect::new(rect.left() + inset, rect.top() + inset, width, height);
-    if current.is_some_and(|old| {
+    let frame = GlassRect::new(rect.left(), rect.top(), width, height);
+    if slab.frame.is_some_and(|old| {
         (old.x - frame.x).abs() < 0.05
             && (old.y - frame.y).abs() < 0.05
             && (old.width - frame.width).abs() < 0.05
@@ -381,28 +679,49 @@ fn sync_slab(
     }) {
         return false;
     }
-    let material = Material {
-        frost: 9.0,
-        refraction: 0.9,
-        depth: 44.0,
-        specular: 0.48,
-        splay: 0.3,
-        ..Material::regular()
-    };
-    match *id {
+    let material = material_for_style(style);
+    let glide = matches!(
+        style,
+        SlabStyle::ActiveTint {
+            spring_glide: true,
+            ..
+        }
+    );
+    match slab.id {
         Some(existing) => {
-            scene.set_frame(existing, frame);
+            let jumped = slab.frame.is_some_and(|old| {
+                let dx = (old.x - frame.x).abs();
+                let dy = (old.y - frame.y).abs();
+                let dw = (old.width - frame.width).abs();
+                let dh = (old.height - frame.height).abs();
+                (dx > 3.0 || dy > 3.0) && dw < 36.0 && dh < 16.0
+            });
+            if glide && jumped {
+                scene.set_frame_with(existing, frame, Spring::new(0.32, 0.16));
+            } else if glide {
+                scene.set_frame(existing, frame);
+            } else {
+                // Structural panels/cards track window and splitter drags immediately.
+                scene.place(existing, frame);
+            }
             scene.set_material(existing, material);
         }
         None => {
-            let glass = LiquidGlass::new(frame)
-                .shape(Shape::Rounded(radius))
+            let liquid_shape = match shape {
+                SlabShape::Rounded(r) => Shape::Rounded(r),
+                SlabShape::Capsule => Shape::Capsule,
+            };
+            let mut glass = LiquidGlass::new(frame)
+                .shape(liquid_shape)
                 .material(material)
-                .z(0);
-            *id = Some(scene.add(glass));
+                .z(z);
+            if interactive {
+                glass = glass.interactive();
+            }
+            slab.id = Some(scene.add(glass));
         }
     }
-    *current = Some(frame);
+    slab.frame = Some(frame);
     true
 }
 
@@ -413,7 +732,7 @@ fn default_login_card(screen: egui::Rect) -> egui::Rect {
     egui::Rect::from_center_size(screen.center(), egui::vec2(card_w, card_h))
 }
 
-fn backdrop_size(physical: (u32, u32), ppp: f32) -> ((u32, u32), f32) {
+pub(crate) fn backdrop_size(physical: (u32, u32), ppp: f32) -> ((u32, u32), f32) {
     let pixels = u64::from(physical.0) * u64::from(physical.1);
     if pixels <= MAX_BACKDROP_PIXELS {
         return (physical, ppp);
@@ -485,34 +804,29 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
     let min_dim = wf.min(hf).max(1.0);
     let dark = mode == ThemeMode::Dark;
     let base = if dark {
-        [0x24, 0x29, 0x2E]
+        [0x13, 0x18, 0x22]
     } else {
-        [0xFA, 0xFB, 0xFC]
+        [0xEC, 0xF1, 0xF8]
     };
-    // GitHub-tinted aurora: a green corner glow anchors the brand, with blue and
-    // violet counterweights that the glass slabs can refract at their edges.
+    // Atmospheric Telegram-inspired aurora mesh so every floating Liquid Glass bezel
+    // refracts crisp emerald, azure, and slate gradients at its beveled edges.
     let glows: &[(f32, f32, f32, f32, [f32; 3])] = if dark {
         &[
-            (0.94, 0.64, 0.34, 0.42, [45.0, 186.0, 78.0]),
-            (0.58, 1.02, 0.30, 0.12, [45.0, 186.0, 78.0]),
-            (0.98, 0.08, 0.36, 0.22, [56.0, 139.0, 253.0]),
-            (0.47, 1.04, 0.40, 0.26, [163.0, 113.0, 247.0]),
-            (0.05, 0.05, 0.62, 0.30, [56.0, 139.0, 253.0]),
+            (0.08, 0.14, 0.56, 0.36, [44.0, 128.0, 232.0]),
+            (0.18, 0.90, 0.44, 0.32, [46.0, 196.0, 94.0]),
+            (0.88, 0.22, 0.54, 0.26, [118.0, 92.0, 232.0]),
+            (0.90, 0.80, 0.46, 0.30, [44.0, 184.0, 92.0]),
+            (0.48, 0.52, 0.65, 0.14, [56.0, 139.0, 253.0]),
         ]
     } else {
         &[
-            (0.94, 0.64, 0.34, 0.40, [45.0, 164.0, 78.0]),
-            (0.58, 1.02, 0.30, 0.10, [45.0, 164.0, 78.0]),
-            (0.98, 0.08, 0.36, 0.20, [9.0, 105.0, 218.0]),
-            (0.47, 1.07, 0.42, 0.28, [130.0, 80.0, 223.0]),
-            (0.05, 0.04, 0.64, 0.28, [9.0, 105.0, 218.0]),
+            (0.08, 0.14, 0.58, 0.32, [68.0, 152.0, 245.0]),
+            (0.18, 0.90, 0.46, 0.28, [52.0, 196.0, 108.0]),
+            (0.88, 0.22, 0.54, 0.22, [138.0, 114.0, 240.0]),
+            (0.90, 0.80, 0.46, 0.24, [54.0, 180.0, 102.0]),
         ]
     };
 
-    // Smooth fields (base colour, glows, sheen and vignette) are evaluated on a
-    // coarse grid and bilinearly sampled. Running exp() per native pixel made
-    // every live-resize frame take tens of milliseconds; these fields change
-    // slowly enough that a fourth-resolution grid is indistinguishable.
     const SMOOTH_STEP: u32 = 4;
     let sw = w.div_ceil(SMOOTH_STEP).max(1);
     let sh = h.div_ceil(SMOOTH_STEP).max(1);
@@ -537,23 +851,21 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
 
             let nx = fx / wf;
             let ny = fy / hf;
-
-            // A broad top-left sheen gives the glass rim something to catch.
-            let sheen = (1.0 - (nx * 0.75 + ny * 0.55).min(1.0)).powi(3);
+            let sheen = (1.0 - (nx * 0.72 + ny * 0.52).min(1.0)).powi(3);
             if dark {
-                color[0] += 6.0 * sheen;
-                color[1] += 7.0 * sheen;
-                color[2] += 6.0 * sheen;
+                color[0] += 8.0 * sheen;
+                color[1] += 10.0 * sheen;
+                color[2] += 12.0 * sheen;
             } else {
                 let lift = 1.0 - (nx * 0.4 + ny * 0.35).min(1.0);
-                color[0] += 1.4 * lift;
-                color[1] += 1.4 * lift;
-                color[2] += 2.2 * lift;
+                color[0] += 4.0 * lift;
+                color[1] += 4.0 * lift;
+                color[2] += 6.0 * lift;
             }
 
             let dx = nx - 0.5;
             let dy = ny - 0.5;
-            let vignette = 1.0 - (dx * dx + dy * dy) * if dark { 0.14 } else { 0.05 };
+            let vignette = 1.0 - (dx * dx + dy * dy) * if dark { 0.16 } else { 0.04 };
             color[0] *= vignette;
             color[1] *= vignette;
             color[2] *= vignette;
@@ -589,22 +901,22 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
                 color[i] = top * (1.0 - ty) + bottom * ty;
             }
 
-            // Fine dot lattice for the glass to bend; quiet enough to read as texture.
-            let dot_x = (fx % 22.0) - 11.0;
-            let dot_y = (fy % 22.0) - 11.0;
-            if dot_x * dot_x + dot_y * dot_y < 1.2 {
+            // Fine dot lattice for the Liquid Glass bevels to refract crisply.
+            let dot_x = (fx % 24.0) - 12.0;
+            let dot_y = (fy % 24.0) - 12.0;
+            if dot_x * dot_x + dot_y * dot_y < 1.3 {
                 if dark {
-                    color[0] += 9.0;
+                    color[0] += 8.0;
                     color[1] += 10.0;
-                    color[2] += 10.0;
+                    color[2] += 11.0;
                 } else {
-                    color[0] -= 6.0;
+                    color[0] -= 7.0;
                     color[1] -= 6.0;
-                    color[2] -= 5.0;
+                    color[2] -= 4.0;
                 }
             }
 
-            let noise = hash01(x, y) * 2.0 - 1.0;
+            let noise = hash01(x, y) * 1.4 - 0.7;
             color[0] += noise;
             color[1] += noise;
             color[2] += noise;
@@ -619,10 +931,30 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
     }
     out
 }
+
 fn hash01(x: u32, y: u32) -> f32 {
     let mut h = x.wrapping_mul(0x8DA6_B343) ^ y.wrapping_mul(0xD816_3841);
     h ^= h >> 13;
     h = h.wrapping_mul(0x85EB_CA6B);
     h ^= h >> 16;
     (h & 0xFFFF) as f32 / 65535.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_size_caps_high_dpi_pixel_budget() {
+        let (sz, scale) = backdrop_size((3840, 2160), 2.0);
+        assert!(u64::from(sz.0) * u64::from(sz.1) <= MAX_BACKDROP_PIXELS + 4096);
+        assert!(scale < 2.0 && scale > 0.5);
+    }
+
+    #[test]
+    fn backdrop_composite_alpha_is_opaque_when_dwm_disabled() {
+        assert_eq!(backdrop_composite_alpha(WinBackdrop::None, true), 255);
+        assert!(backdrop_composite_alpha(WinBackdrop::Acrylic, true) < 255);
+        assert!(backdrop_composite_alpha(WinBackdrop::Mica, true) < 255);
+    }
 }

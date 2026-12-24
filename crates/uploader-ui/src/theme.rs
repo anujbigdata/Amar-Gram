@@ -63,57 +63,57 @@ pub struct Palette {
 
 pub const DARK: Palette = Palette {
     dark: true,
-    // GitHub Primer dark canvas with flat, opaque surfaces.
-    bg: Color32::from_rgb(0x24, 0x29, 0x2E),
-    panel: Color32::from_rgb(0x2B, 0x31, 0x37),
-    card: Color32::from_rgb(0x2F, 0x36, 0x3D),
-    card_hover: Color32::from_rgb(0x37, 0x3E, 0x47),
-    card_active: Color32::from_rgb(0x3D, 0x44, 0x4D),
-    input: Color32::from_rgb(0x1C, 0x21, 0x27),
-    stroke: Color32::from_rgb(0x30, 0x36, 0x3D),
-    stroke_strong: Color32::from_rgb(0x44, 0x4C, 0x56),
-    highlight: Color32::from_rgb(0x43, 0x4A, 0x53),
-    text: Color32::from_rgb(0xE6, 0xED, 0xF3),
-    muted: Color32::from_rgb(0x8B, 0x94, 0x9E),
-    faint: Color32::from_rgb(0x6E, 0x76, 0x81),
-    // Primer's signature green for primary actions.
-    accent: Color32::from_rgb(0x2D, 0xA4, 0x4E),
-    accent_hover: Color32::from_rgb(0x3F, 0xB9, 0x50),
-    accent_pressed: Color32::from_rgb(0x23, 0x86, 0x36),
-    accent_soft: rgba(0x2D, 0xA4, 0x4E, 46),
+    // Translucent deep slate glass layers so Liquid Glass + Windows Acrylic breathe underneath.
+    bg: rgba(0x13, 0x17, 0x20, 24),
+    panel: rgba(0x1B, 0x21, 0x2C, 96),
+    card: rgba(0x1E, 0x26, 0x33, 66),
+    card_hover: rgba(0x2B, 0x35, 0x47, 134),
+    card_active: rgba(0x35, 0x42, 0x58, 168),
+    input: rgba(0x11, 0x15, 0x1E, 128),
+    stroke: rgba(0xFF, 0xFF, 0xFF, 26),
+    stroke_strong: rgba(0xFF, 0xFF, 0xFF, 52),
+    highlight: rgba(0xFF, 0xFF, 0xFF, 48),
+    text: Color32::from_rgb(0xF3, 0xF6, 0xFB),
+    muted: Color32::from_rgb(0xAD, 0xB8, 0xC9),
+    faint: Color32::from_rgb(0x7D, 0x89, 0x9D),
+    // Telegram macOS / Amar Gram vibrant emerald green.
+    accent: Color32::from_rgb(0x30, 0xC4, 0x5D),
+    accent_hover: Color32::from_rgb(0x3F, 0xD2, 0x6C),
+    accent_pressed: Color32::from_rgb(0x24, 0xA1, 0x48),
+    accent_soft: rgba(0x30, 0xC4, 0x5D, 50),
     on_accent: Color32::WHITE,
-    success: Color32::from_rgb(0x3F, 0xB9, 0x50),
-    warning: Color32::from_rgb(0xD2, 0x99, 0x22),
-    danger: Color32::from_rgb(0xF8, 0x51, 0x49),
-    info: Color32::from_rgb(0x58, 0xA6, 0xFF),
+    success: Color32::from_rgb(0x3F, 0xD2, 0x6C),
+    warning: Color32::from_rgb(0xE0, 0xA8, 0x2E),
+    danger: Color32::from_rgb(0xFA, 0x5A, 0x52),
+    info: Color32::from_rgb(0x4C, 0xA8, 0xFF),
     shadow: Color32::from_black_alpha(150),
 };
 
 pub const LIGHT: Palette = Palette {
     dark: false,
-    // GitHub Primer light canvas: #FAFBFC with layered white surfaces.
-    bg: Color32::from_rgb(0xFA, 0xFB, 0xFC),
-    panel: rgba(0xFF, 0xFF, 0xFF, 248),
-    card: rgba(0xFF, 0xFF, 0xFF, 196),
-    card_hover: rgba(0xFF, 0xFF, 0xFF, 220),
-    card_active: rgba(0xEA, 0xEE, 0xF2, 240),
-    input: rgba(0xF6, 0xF8, 0xFA, 215),
-    stroke: Color32::from_rgb(0xD0, 0xD7, 0xDE),
-    stroke_strong: Color32::from_rgb(0xAF, 0xB8, 0xC1),
-    highlight: rgba(0xFF, 0xFF, 0xFF, 210),
-    text: Color32::from_rgb(0x1F, 0x23, 0x28),
-    muted: Color32::from_rgb(0x57, 0x60, 0x6A),
-    faint: Color32::from_rgb(0x6E, 0x77, 0x81),
-    accent: Color32::from_rgb(0x2D, 0xA4, 0x4E),
-    accent_hover: Color32::from_rgb(0x2C, 0x97, 0x4B),
-    accent_pressed: Color32::from_rgb(0x29, 0x8E, 0x46),
-    accent_soft: rgba(0x2D, 0xA4, 0x4E, 30),
+    // Luminous frosted glass surfaces matching macOS Light Liquid Glass & Fluent 2 Acrylic.
+    bg: rgba(0xF2, 0xF5, 0xFA, 28),
+    panel: rgba(0xFF, 0xFF, 0xFF, 118),
+    card: rgba(0xFF, 0xFF, 0xFF, 76),
+    card_hover: rgba(0xFF, 0xFF, 0xFF, 168),
+    card_active: rgba(0xE7, 0xEE, 0xF8, 198),
+    input: rgba(0xF6, 0xF8, 0xFC, 150),
+    stroke: rgba(0x14, 0x1C, 0x28, 28),
+    stroke_strong: rgba(0x14, 0x1C, 0x28, 52),
+    highlight: rgba(0xFF, 0xFF, 0xFF, 235),
+    text: Color32::from_rgb(0x14, 0x18, 0x20),
+    muted: Color32::from_rgb(0x4E, 0x59, 0x6A),
+    faint: Color32::from_rgb(0x6E, 0x7A, 0x8C),
+    accent: Color32::from_rgb(0x20, 0x9C, 0x44),
+    accent_hover: Color32::from_rgb(0x28, 0xB0, 0x4E),
+    accent_pressed: Color32::from_rgb(0x1B, 0x83, 0x38),
+    accent_soft: rgba(0x20, 0x9C, 0x44, 34),
     on_accent: Color32::WHITE,
-    success: Color32::from_rgb(0x1A, 0x7F, 0x37),
-    warning: Color32::from_rgb(0x9A, 0x67, 0x00),
-    danger: Color32::from_rgb(0xCF, 0x22, 0x2E),
-    info: Color32::from_rgb(0x09, 0x69, 0xDA),
-    shadow: Color32::from_black_alpha(36),
+    success: Color32::from_rgb(0x1A, 0x8A, 0x3C),
+    warning: Color32::from_rgb(0xA6, 0x6E, 0x00),
+    danger: Color32::from_rgb(0xD1, 0x24, 0x2F),
+    info: Color32::from_rgb(0x0A, 0x7A, 0xCA),
+    shadow: Color32::from_black_alpha(38),
 };
 
 impl ThemeMode {
@@ -231,8 +231,12 @@ fn visuals(p: &Palette) -> Visuals {
     };
     visuals.dark_mode = p.dark;
     visuals.override_text_color = Some(p.text);
-    visuals.panel_fill = p.bg;
-    visuals.window_fill = p.panel;
+    visuals.panel_fill = Color32::TRANSPARENT;
+    visuals.window_fill = if p.dark {
+        rgba(0x1A, 0x1F, 0x29, 232)
+    } else {
+        rgba(0xFB, 0xFC, 0xFF, 238)
+    };
     visuals.window_stroke = Stroke::new(1.0, p.stroke);
     visuals.window_corner_radius = CornerRadius::same(14);
     visuals.menu_corner_radius = CornerRadius::same(10);
@@ -317,7 +321,7 @@ pub fn tabular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
-pub const RADIUS_CARD: u8 = 12;
+pub const RADIUS_CARD: u8 = 16;
 
 pub fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
@@ -327,11 +331,31 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
         .inner_margin(Margin::same(16))
 }
 
-pub fn modal_frame(p: &Palette) -> egui::Frame {
+/// Inner sub-card frame used inside glass sidebars/drawers where there isn't a
+/// dedicated `liquid-rust` slab behind each sub-section.
+pub fn nested_card_frame(p: &Palette) -> egui::Frame {
+    let fill = if p.dark {
+        rgba(0x23, 0x2C, 0x3B, 98)
+    } else {
+        rgba(0xFF, 0xFF, 0xFF, 118)
+    };
     egui::Frame::new()
-        .fill(p.panel)
+        .fill(fill)
+        .stroke(Stroke::new(1.0, p.stroke))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(12))
+}
+
+pub fn modal_frame(p: &Palette) -> egui::Frame {
+    let fill = if p.dark {
+        rgba(0x1B, 0x20, 0x2A, 240)
+    } else {
+        rgba(0xFA, 0xFC, 0xFF, 244)
+    };
+    egui::Frame::new()
+        .fill(fill)
         .stroke(Stroke::new(1.0, p.stroke_strong))
-        .corner_radius(CornerRadius::same(16))
+        .corner_radius(CornerRadius::same(18))
         .shadow(Shadow {
             offset: [0, 20],
             blur: 48,

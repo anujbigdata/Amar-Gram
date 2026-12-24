@@ -170,6 +170,8 @@ pub struct ChatSummary {
     pub forum: bool,
     pub created_by_me: bool,
     pub archived: bool,
+    pub unread_count: u32,
+    pub muted: bool,
 }
 
 impl ChatSummary {
@@ -181,12 +183,70 @@ impl ChatSummary {
     }
 }
 
+/// Visual icon category derived from a Telegram dialog folder's filter/emoticon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FolderIconKind {
+    #[default]
+    Custom,
+    All,
+    Chats,
+    Groups,
+    Channels,
+    Bots,
+    Contacts,
+    Unread,
+    Unmuted,
+    Work,
+    Study,
+    Star,
+    Home,
+    Music,
+    Game,
+}
+
 /// A Telegram chat folder (dialog filter) configured on the user's account.
 #[derive(Debug, Clone)]
 pub struct ChatFolder {
     pub id: i32,
     pub title: String,
     pub chat_ids: Vec<i64>,
+    pub icon: FolderIconKind,
+    pub unread_count: u32,
+    pub has_unmuted_unread: bool,
+}
+
+/// A Telegram contact shown in the Contacts sidebar tab.
+#[derive(Debug, Clone)]
+pub struct ContactSummary {
+    pub id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub is_mutual: bool,
+    pub is_bot: bool,
+    pub online: bool,
+    pub status_text: String,
+}
+
+/// Direction/outcome of a Telegram voice or video call log entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallDirection {
+    Incoming,
+    Outgoing,
+    Missed,
+}
+
+/// One voice or video call entry shown in the Calls sidebar tab.
+#[derive(Debug, Clone)]
+pub struct CallSummary {
+    pub message_id: i32,
+    pub peer_id: i64,
+    pub peer_name: String,
+    pub username: Option<String>,
+    pub video: bool,
+    pub direction: CallDirection,
+    pub duration_secs: Option<u32>,
+    pub date_unix: i64,
 }
 
 /// A forum topic destination inside a supergroup.
@@ -423,6 +483,12 @@ pub struct EngineSnapshot {
     pub folders: Vec<ChatFolder>,
     pub chats_loading: bool,
     pub chats_error: Option<String>,
+    pub contacts: Vec<ContactSummary>,
+    pub contacts_loading: bool,
+    pub contacts_error: Option<String>,
+    pub calls: Vec<CallSummary>,
+    pub calls_loading: bool,
+    pub calls_error: Option<String>,
     /// Namespace-tagged peer key of the selected destination.
     pub selected_chat: Option<i64>,
     pub topics: Vec<TopicSummary>,
@@ -480,6 +546,12 @@ impl Default for EngineSnapshot {
             folders: Vec::new(),
             chats_loading: false,
             chats_error: None,
+            contacts: Vec::new(),
+            contacts_loading: false,
+            contacts_error: None,
+            calls: Vec::new(),
+            calls_loading: false,
+            calls_error: None,
             selected_chat: None,
             topics: Vec::new(),
             topics_loading: false,
@@ -663,6 +735,8 @@ pub enum EngineCommand {
     },
     Logout,
     RefreshDialogs,
+    RefreshContacts,
+    RefreshCalls,
     CreateChat {
         kind: NewChatKind,
         title: String,
@@ -780,6 +854,8 @@ impl fmt::Debug for EngineCommand {
                 .finish(),
             Self::Logout => f.write_str("Logout"),
             Self::RefreshDialogs => f.write_str("RefreshDialogs"),
+            Self::RefreshContacts => f.write_str("RefreshContacts"),
+            Self::RefreshCalls => f.write_str("RefreshCalls"),
             Self::CreateChat { kind, title, .. } => f
                 .debug_struct("CreateChat")
                 .field("kind", kind)

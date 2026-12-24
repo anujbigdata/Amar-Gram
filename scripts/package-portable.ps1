@@ -26,6 +26,7 @@ rebuilding it. The executable should have been built with -C target-feature=+crt
 param(
     [string]$Version,
     [string]$OutputDirectory,
+    [string]$Target,
     [switch]$SkipBuild
 )
 
@@ -51,10 +52,17 @@ if ($Version -ne $workspaceVersion) {
     throw "Version '$Version' does not match Cargo.toml workspace version '$workspaceVersion'."
 }
 
-$target = 'x86_64-pc-windows-msvc'
+if ([string]::IsNullOrWhiteSpace($Target)) {
+    if (Get-Command link.exe -ErrorAction SilentlyContinue) {
+        $Target = 'x86_64-pc-windows-msvc'
+    }
+    else {
+        $Target = 'x86_64-pc-windows-gnullvm'
+    }
+}
 $bundleName = "Amar-Gram-v$Version-windows-x64"
 $zipName = "$bundleName-portable.zip"
-$exeSource = Join-Path $repoRoot "target\$target\release\amar-gram.exe"
+$exeSource = Join-Path $repoRoot "target\$Target\release\amar-gram.exe"
 
 if (-not $SkipBuild) {
     $cargo = Get-Command cargo -ErrorAction SilentlyContinue
@@ -65,16 +73,18 @@ if (-not $SkipBuild) {
     $previousRustFlags = $env:RUSTFLAGS
     Push-Location $repoRoot
     try {
-        $staticCrtFlag = '-C target-feature=+crt-static'
-        if ([string]::IsNullOrWhiteSpace($previousRustFlags)) {
-            $env:RUSTFLAGS = $staticCrtFlag
-        }
-        else {
-            $env:RUSTFLAGS = "$previousRustFlags $staticCrtFlag"
+        if ($Target -like '*-msvc') {
+            $staticCrtFlag = '-C target-feature=+crt-static'
+            if ([string]::IsNullOrWhiteSpace($previousRustFlags)) {
+                $env:RUSTFLAGS = $staticCrtFlag
+            }
+            else {
+                $env:RUSTFLAGS = "$previousRustFlags $staticCrtFlag"
+            }
         }
 
-        Write-Host "Building amar-gram $Version for $target with the static C runtime..."
-        & cargo build --release --locked -p amar-gram --target $target
+        Write-Host "Building amar-gram $Version for $Target..."
+        & cargo build --release --locked -p amar-gram --target $Target
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }

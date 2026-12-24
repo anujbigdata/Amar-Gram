@@ -4739,6 +4739,15 @@ dependencies = [
  "rfd",
  "tracing",
  "uploader-engine",
+ "uploader-win-glass",
+]
+
+[[package]]
+name = "uploader-win-glass"
+version = "0.1.1"
+dependencies = [
+ "raw-window-handle",
+ "windows",
 ]
 
 [[package]]

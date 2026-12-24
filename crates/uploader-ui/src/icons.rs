@@ -51,6 +51,47 @@ pub enum Icon {
     Layers,
     Edit,
     Sidebar,
+    Chats,
+    ChatBubble,
+    Contact,
+    Call,
+    Sliders,
+    Compose,
+    ChevronRight,
+    User,
+    Bot,
+    Unread,
+    Briefcase,
+    Book,
+    Star,
+    Home,
+    Music,
+    Game,
+    VideoCall,
+    CallIncoming,
+    CallOutgoing,
+    CallMissed,
+}
+
+/// Maps an engine folder category to a vector icon.
+pub fn icon_for_folder(kind: uploader_engine::FolderIconKind) -> Icon {
+    use uploader_engine::FolderIconKind;
+    match kind {
+        FolderIconKind::All => Icon::Chats,
+        FolderIconKind::Chats => Icon::ChatBubble,
+        FolderIconKind::Groups => Icon::Users,
+        FolderIconKind::Channels => Icon::Channel,
+        FolderIconKind::Bots => Icon::Bot,
+        FolderIconKind::Contacts => Icon::User,
+        FolderIconKind::Unread | FolderIconKind::Unmuted => Icon::Unread,
+        FolderIconKind::Work => Icon::Briefcase,
+        FolderIconKind::Study => Icon::Book,
+        FolderIconKind::Star => Icon::Star,
+        FolderIconKind::Home => Icon::Home,
+        FolderIconKind::Music => Icon::Music,
+        FolderIconKind::Game => Icon::Game,
+        FolderIconKind::Custom => Icon::Folder,
+    }
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
@@ -482,6 +523,178 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
                 p(0.16, 0.2),
             ]);
             line(&[p(0.42, 0.2), p(0.42, 0.8)]);
+        }
+        Icon::Chats => {
+            // Front chat bubble (left-bottom) + back bubble (top-right), matching macOS All Chats.
+            let front = Rect::from_min_max(p(0.1, 0.34), p(0.7, 0.78));
+            painter.rect_stroke(front, 5.0, stroke, StrokeKind::Inside);
+            line(&[p(0.18, 0.77), p(0.12, 0.88), p(0.30, 0.78)]);
+            line(&[
+                p(0.34, 0.34),
+                p(0.34, 0.22),
+                p(0.88, 0.22),
+                p(0.88, 0.64),
+                p(0.70, 0.64),
+            ]);
+        }
+        Icon::ChatBubble => {
+            let bubble = Rect::from_min_max(p(0.14, 0.2), p(0.86, 0.74));
+            painter.rect_stroke(bubble, 6.0, stroke, StrokeKind::Inside);
+            line(&[p(0.24, 0.73), p(0.18, 0.86), p(0.40, 0.74)]);
+        }
+        Icon::Contact => {
+            painter.circle_stroke(p(0.5, 0.5), r.width() * 0.4, stroke);
+            painter.circle_stroke(p(0.5, 0.38), r.width() * 0.13, stroke);
+            let mut arc = Vec::new();
+            for step in 0..=10 {
+                let t = step as f32 / 10.0;
+                let angle = std::f32::consts::PI + t * std::f32::consts::PI;
+                arc.push(p(0.5, 0.76) + vec2(angle.cos() * 0.23, angle.sin() * 0.17) * r.width());
+            }
+            line(&arc);
+        }
+        Icon::Call => {
+            line(&[
+                p(0.26, 0.20),
+                p(0.38, 0.20),
+                p(0.44, 0.36),
+                p(0.34, 0.45),
+                p(0.55, 0.66),
+                p(0.64, 0.56),
+                p(0.80, 0.62),
+                p(0.80, 0.74),
+                p(0.72, 0.82),
+                p(0.52, 0.78),
+                p(0.22, 0.48),
+                p(0.18, 0.28),
+                p(0.26, 0.20),
+            ]);
+        }
+        Icon::Sliders => {
+            line(&[p(0.14, 0.28), p(0.86, 0.28)]);
+            line(&[p(0.14, 0.5), p(0.86, 0.5)]);
+            line(&[p(0.14, 0.72), p(0.86, 0.72)]);
+            dot(p(0.34, 0.28), r.width() * 0.085);
+            dot(p(0.66, 0.5), r.width() * 0.085);
+            dot(p(0.42, 0.72), r.width() * 0.085);
+        }
+        Icon::Compose => {
+            line(&[
+                p(0.52, 0.18),
+                p(0.2, 0.18),
+                p(0.2, 0.82),
+                p(0.82, 0.82),
+                p(0.82, 0.48),
+            ]);
+            line(&[p(0.46, 0.54), p(0.84, 0.16)]);
+            line(&[p(0.46, 0.54), p(0.42, 0.60), p(0.50, 0.58)]);
+        }
+        Icon::ChevronRight => {
+            line(&[p(0.38, 0.24), p(0.64, 0.5), p(0.38, 0.76)]);
+        }
+        Icon::User => {
+            painter.circle_stroke(p(0.5, 0.34), r.width() * 0.16, stroke);
+            let mut shoulders = Vec::new();
+            for step in 0..=12 {
+                let t = step as f32 / 12.0;
+                let angle = std::f32::consts::PI + t * std::f32::consts::PI;
+                shoulders
+                    .push(p(0.5, 0.84) + vec2(angle.cos() * 0.3, angle.sin() * 0.24) * r.width());
+            }
+            line(&shoulders);
+        }
+        Icon::Bot => {
+            line(&[p(0.5, 0.12), p(0.5, 0.24)]);
+            dot(p(0.5, 0.11), r.width() * 0.045);
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.18, 0.24), p(0.82, 0.80)),
+                5.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            dot(p(0.37, 0.48), r.width() * 0.055);
+            dot(p(0.63, 0.48), r.width() * 0.055);
+            line(&[p(0.36, 0.65), p(0.64, 0.65)]);
+        }
+        Icon::Unread => {
+            let bubble = Rect::from_min_max(p(0.14, 0.22), p(0.86, 0.74));
+            painter.rect_stroke(bubble, 5.0, stroke, StrokeKind::Inside);
+            line(&[p(0.24, 0.73), p(0.18, 0.86), p(0.38, 0.74)]);
+            line(&[p(0.31, 0.42), p(0.69, 0.42)]);
+            line(&[p(0.31, 0.56), p(0.56, 0.56)]);
+        }
+        Icon::Briefcase => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.12, 0.32), p(0.88, 0.82)),
+                4.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(&[p(0.35, 0.32), p(0.35, 0.20), p(0.65, 0.20), p(0.65, 0.32)]);
+            line(&[p(0.12, 0.54), p(0.88, 0.54)]);
+        }
+        Icon::Book => {
+            line(&[
+                p(0.5, 0.26),
+                p(0.14, 0.20),
+                p(0.14, 0.76),
+                p(0.5, 0.82),
+                p(0.86, 0.76),
+                p(0.86, 0.20),
+                p(0.5, 0.26),
+            ]);
+            line(&[p(0.5, 0.26), p(0.5, 0.82)]);
+        }
+        Icon::Star => {
+            let mut pts = Vec::with_capacity(11);
+            for i in 0..=10 {
+                let radius = if i % 2 == 0 { 0.42 } else { 0.18 };
+                let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                pts.push(p(0.5, 0.52) + vec2(angle.cos(), angle.sin()) * r.width() * radius);
+            }
+            line(&pts);
+        }
+        Icon::Home => {
+            line(&[p(0.12, 0.48), p(0.5, 0.16), p(0.88, 0.48)]);
+            line(&[p(0.22, 0.42), p(0.22, 0.84), p(0.78, 0.84), p(0.78, 0.42)]);
+        }
+        Icon::Music => {
+            line(&[p(0.42, 0.72), p(0.42, 0.22), p(0.78, 0.16), p(0.78, 0.66)]);
+            painter.circle_stroke(p(0.32, 0.74), r.width() * 0.11, stroke);
+            painter.circle_stroke(p(0.68, 0.68), r.width() * 0.11, stroke);
+        }
+        Icon::Game => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.12, 0.30), p(0.88, 0.74)),
+                8.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(&[p(0.26, 0.52), p(0.42, 0.52)]);
+            line(&[p(0.34, 0.44), p(0.34, 0.60)]);
+            dot(p(0.66, 0.46), r.width() * 0.05);
+            dot(p(0.74, 0.56), r.width() * 0.05);
+        }
+        Icon::VideoCall => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.12, 0.28), p(0.66, 0.72)),
+                4.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            closed(&[p(0.68, 0.42), p(0.88, 0.30), p(0.88, 0.70), p(0.68, 0.58)]);
+        }
+        Icon::CallIncoming => {
+            line(&[p(0.74, 0.24), p(0.26, 0.74)]);
+            line(&[p(0.26, 0.46), p(0.26, 0.74), p(0.54, 0.74)]);
+        }
+        Icon::CallOutgoing => {
+            line(&[p(0.26, 0.74), p(0.74, 0.24)]);
+            line(&[p(0.46, 0.24), p(0.74, 0.24), p(0.74, 0.52)]);
+        }
+        Icon::CallMissed => {
+            line(&[p(0.22, 0.32), p(0.5, 0.66), p(0.78, 0.32)]);
+            line(&[p(0.78, 0.56), p(0.78, 0.32), p(0.54, 0.32)]);
         }
     }
 }

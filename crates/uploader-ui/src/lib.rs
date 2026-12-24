@@ -45,6 +45,7 @@ pub fn run(handle: EngineHandle) -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([1000.0, 680.0])
+            .with_transparent(true)
             .with_title("Amar Gram")
             .with_icon(Arc::new(app_icon())),
         renderer: eframe::Renderer::Wgpu,

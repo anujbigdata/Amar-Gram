@@ -55,6 +55,16 @@ pub struct InstanceLock {
     _file: fs::File,
 }
 
+/// Persisted Windows DWM glass backdrop preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PersistedBackdrop {
+    #[default]
+    Acrylic,
+    Mica,
+    TabbedMica,
+    None,
+}
+
 /// Persisted non-sensitive UI preferences restored on startup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPrefs {
@@ -63,6 +73,8 @@ pub struct UiPrefs {
     pub sidebar_width: f32,
     pub inspector_open: bool,
     pub show_joined: bool,
+    #[serde(default)]
+    pub backdrop: PersistedBackdrop,
 }
 
 impl Default for UiPrefs {
@@ -72,7 +84,8 @@ impl Default for UiPrefs {
             sidebar_open: true,
             sidebar_width: 322.0,
             inspector_open: true,
-            show_joined: false,
+            show_joined: true,
+            backdrop: PersistedBackdrop::default(),
         }
     }
 }
@@ -488,6 +501,18 @@ mod tests {
         let formatted = format!("{bad:?}");
         assert!(!formatted.contains("not-hex"));
         assert!(formatted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn ui_prefs_legacy_json_deserializes_with_default_backdrop() {
+        let legacy = r#"{"dark":false,"sidebar_open":true,"sidebar_width":340.0,"inspector_open":false,"show_joined":true}"#;
+        let parsed: UiPrefs = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.dark);
+        assert!(parsed.sidebar_open);
+        assert_eq!(parsed.sidebar_width, 340.0);
+        assert!(!parsed.inspector_open);
+        assert!(parsed.show_joined);
+        assert_eq!(parsed.backdrop, PersistedBackdrop::Acrylic);
     }
 
     #[test]
