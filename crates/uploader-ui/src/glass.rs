@@ -174,9 +174,9 @@ impl GlassBackdrop {
         inner.scene.appearance = Appearance {
             dark: theme == ThemeMode::Dark,
             transparency: if authenticated {
-                if theme == ThemeMode::Dark { 0.78 } else { 0.28 }
+                if theme == ThemeMode::Dark { 0.34 } else { 0.28 }
             } else if theme == ThemeMode::Dark {
-                0.70
+                0.40
             } else {
                 0.36
             },
@@ -411,12 +411,12 @@ impl Inner {
         let mut changed = clear_slab(&mut self.scene, &mut self.login);
         let dark = theme == ThemeMode::Dark;
         let accent = if dark {
-            Color::hex(0x30C45D).with_alpha(0.28)
+            Color::hex(0x233132).with_alpha(0.36)
         } else {
             Color::hex(0x2481CC).with_alpha(0.10)
         };
         let folder_tint = if dark {
-            Color::hex(0x30C45D).with_alpha(0.22)
+            Color::hex(0x233132).with_alpha(0.28)
         } else {
             Color::hex(0x2481CC).with_alpha(0.08)
         };
@@ -807,20 +807,17 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
     let min_dim = wf.min(hf).max(1.0);
     let dark = mode == ThemeMode::Dark;
     let base = if dark {
-        [0x0A, 0x0E, 0x16]
+        [0x00, 0x00, 0x00]
     } else {
         [0xF1, 0xF1, 0xF3]
     };
-    // In Dark mode keep the existing atmospheric aurora mesh.
-    // In Light mode use a strictly minimalist #F1F1F3 canvas with subtle #FFFFFF /
-    // soft #EBF5FE ice sheen so white glass surfaces have zero green tint.
+    // Both themes stay strictly free of green/blue aurora background gradients:
+    // Dark mode uses a pure #000000 OLED canvas with ultra-subtle neutral charcoal
+    // (#181818 / #212124) sheen; Light mode uses #F1F1F3 with soft white ice sheen.
     let glows: &[(f32, f32, f32, f32, [f32; 3])] = if dark {
         &[
-            (0.08, 0.14, 0.56, 0.26, [34.0, 108.0, 214.0]),
-            (0.18, 0.90, 0.44, 0.24, [34.0, 168.0, 82.0]),
-            (0.88, 0.22, 0.54, 0.20, [94.0, 74.0, 206.0]),
-            (0.90, 0.80, 0.46, 0.22, [34.0, 158.0, 82.0]),
-            (0.48, 0.52, 0.65, 0.10, [44.0, 114.0, 218.0]),
+            (0.18, 0.16, 0.56, 0.08, [24.0, 24.0, 24.0]),
+            (0.84, 0.80, 0.52, 0.07, [33.0, 33.0, 36.0]),
         ]
     } else {
         &[
@@ -856,9 +853,9 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
             let ny = fy / hf;
             let sheen = (1.0 - (nx * 0.72 + ny * 0.52).min(1.0)).powi(3);
             if dark {
-                color[0] += 8.0 * sheen;
-                color[1] += 10.0 * sheen;
-                color[2] += 12.0 * sheen;
+                color[0] += 3.0 * sheen;
+                color[1] += 3.0 * sheen;
+                color[2] += 3.0 * sheen;
             } else {
                 let lift = 1.0 - (nx * 0.4 + ny * 0.35).min(1.0);
                 color[0] += 4.0 * lift;
@@ -868,7 +865,7 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
 
             let dx = nx - 0.5;
             let dy = ny - 0.5;
-            let vignette = 1.0 - (dx * dx + dy * dy) * if dark { 0.16 } else { 0.04 };
+            let vignette = 1.0 - (dx * dx + dy * dy) * if dark { 0.05 } else { 0.04 };
             color[0] *= vignette;
             color[1] *= vignette;
             color[2] *= vignette;
@@ -904,14 +901,14 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
                 color[i] = top * (1.0 - ty) + bottom * ty;
             }
 
-            // Fine dot lattice for the Liquid Glass bevels to refract crisply.
+            // Fine neutral dot lattice for the Liquid Glass bevels to refract crisply.
             let dot_x = (fx % 24.0) - 12.0;
             let dot_y = (fy % 24.0) - 12.0;
             if dot_x * dot_x + dot_y * dot_y < 1.3 {
                 if dark {
-                    color[0] += 8.0;
-                    color[1] += 10.0;
-                    color[2] += 11.0;
+                    color[0] += 4.0;
+                    color[1] += 4.0;
+                    color[2] += 4.0;
                 } else {
                     color[0] -= 7.0;
                     color[1] -= 6.0;

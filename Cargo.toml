@@ -35,6 +35,7 @@ grammers-client = { version = "0.12", features = ["html", "markdown"] }
 
 eframe = "0.37"
 egui = "0.37"
+egui-pop-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
 liquid-rust = { git = "https://github.com/al1h3n/liquid-rust.git", rev = "e5558cea5c52d5c73ab4a3e01056868ab4a0d1f4" }
 
 [profile.release]

@@ -68,7 +68,7 @@ mod win_impl {
     /// Windows COLORREF (`0x00BBGGRR`) for the title bar caption surface.
     pub(super) fn caption_color_ref(dark_mode: bool, _backdrop: WinBackdrop) -> u32 {
         if dark_mode {
-            0x0020_1713 // #131720
+            0x0000_0000 // #000000
         } else {
             0x00F3_F1F1 // #F1F1F3
         }

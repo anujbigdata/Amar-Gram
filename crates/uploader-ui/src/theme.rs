@@ -63,30 +63,30 @@ pub struct Palette {
 
 pub const DARK: Palette = Palette {
     dark: true,
-    // Deep obsidian translucent glass layers so Liquid Glass + Windows Acrylic keep rich dark contrast.
-    bg: rgba(0x09, 0x0D, 0x15, 118),
-    panel: rgba(0x11, 0x16, 0x22, 134),
-    card: rgba(0x15, 0x1C, 0x2A, 116),
-    card_hover: rgba(0x21, 0x2B, 0x3E, 172),
-    card_active: rgba(0x2B, 0x37, 0x50, 198),
-    input: rgba(0x0C, 0x11, 0x1B, 172),
-    stroke: rgba(0xFF, 0xFF, 0xFF, 26),
-    stroke_strong: rgba(0xFF, 0xFF, 0xFF, 52),
-    highlight: rgba(0xFF, 0xFF, 0xFF, 48),
-    text: Color32::from_rgb(0xF3, 0xF6, 0xFB),
-    muted: Color32::from_rgb(0xAD, 0xB8, 0xC9),
-    faint: Color32::from_rgb(0x7D, 0x89, 0x9D),
-    // Telegram macOS / Amar Gram vibrant emerald green.
-    accent: Color32::from_rgb(0x30, 0xC4, 0x5D),
-    accent_hover: Color32::from_rgb(0x3F, 0xD2, 0x6C),
-    accent_pressed: Color32::from_rgb(0x24, 0xA1, 0x48),
-    accent_soft: rgba(0x30, 0xC4, 0x5D, 50),
+    // OLED pure black canvas (#000000), #181818 elevated cards/panels, #212124 inner groups/inputs, #233132 hover.
+    bg: rgba(0x00, 0x00, 0x00, 240),
+    panel: rgba(0x18, 0x18, 0x18, 238),
+    card: rgba(0x18, 0x18, 0x18, 236),
+    card_hover: Color32::from_rgb(0x23, 0x31, 0x32),
+    card_active: Color32::from_rgb(0x29, 0x39, 0x3A),
+    input: Color32::from_rgb(0x21, 0x21, 0x24),
+    stroke: rgba(0xFF, 0xFF, 0xFF, 18),
+    stroke_strong: rgba(0xFF, 0xFF, 0xFF, 32),
+    highlight: rgba(0xFF, 0xFF, 0xFF, 28),
+    text: Color32::from_rgb(0xF5, 0xF7, 0xFA),
+    muted: Color32::from_rgb(0x94, 0x99, 0xA3),
+    faint: Color32::from_rgb(0x68, 0x6E, 0x78),
+    // Minimalist Dark Telegram Cyan-Teal accent (zero GitHub green).
+    accent: Color32::from_rgb(0x36, 0xB5, 0xC2),
+    accent_hover: Color32::from_rgb(0x45, 0xC6, 0xD4),
+    accent_pressed: Color32::from_rgb(0x2A, 0x98, 0xA4),
+    accent_soft: Color32::from_rgb(0x23, 0x31, 0x32),
     on_accent: Color32::WHITE,
-    success: Color32::from_rgb(0x3F, 0xD2, 0x6C),
+    success: Color32::from_rgb(0x36, 0xB5, 0xC2),
     warning: Color32::from_rgb(0xE0, 0xA8, 0x2E),
-    danger: Color32::from_rgb(0xFA, 0x5A, 0x52),
-    info: Color32::from_rgb(0x4C, 0xA8, 0xFF),
-    shadow: Color32::from_black_alpha(150),
+    danger: Color32::from_rgb(0xF0, 0x5A, 0x54),
+    info: Color32::from_rgb(0x4A, 0xA8, 0xDE),
+    shadow: Color32::from_black_alpha(175),
 };
 
 pub const LIGHT: Palette = Palette {
@@ -175,6 +175,17 @@ pub fn install_fonts(ctx: &egui::Context) {
         mono.insert(0, "consolas".to_owned());
     }
 
+    egui_phosphor::add_font_bytes_to_fonts(
+        &mut fonts,
+        "phosphor",
+        egui_phosphor::Variant::Regular.font_bytes(),
+    );
+    egui_phosphor::add_font_bytes_as_family(
+        &mut fonts,
+        "phosphor-fill",
+        egui_phosphor::Variant::Fill.font_bytes(),
+    );
+
     ctx.set_fonts(fonts);
 }
 
@@ -189,7 +200,7 @@ pub fn apply_palette(ctx: &egui::Context, palette: &Palette, mode: ThemeMode) {
     };
     ctx.set_theme(preference);
     let mut style = (*ctx.style_of(theme)).clone();
-    style.animation_time = 0.14;
+    style.animation_time = 0.22;
     style.visuals = visuals(palette);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 7.0);
@@ -199,6 +210,8 @@ pub fn apply_palette(ctx: &egui::Context, palette: &Palette, mode: ThemeMode) {
     style.spacing.scroll.floating = true;
     style.spacing.window_margin = Margin::same(16);
     style.spacing.menu_margin = Margin::same(6);
+    // Generous resize grab radius makes dragging the left sidebar edge effortless.
+    style.interaction.resize_grab_radius_side = 7.0;
     // Prevent accidental tooltips on quick pointer pass, then appear crisply
     style.interaction.tooltip_delay = 0.42;
     style.interaction.show_tooltips_only_when_still = true;
@@ -234,7 +247,7 @@ fn visuals(p: &Palette) -> Visuals {
     visuals.override_text_color = Some(p.text);
     visuals.panel_fill = Color32::TRANSPARENT;
     visuals.window_fill = if p.dark {
-        rgba(0x1A, 0x1F, 0x29, 232)
+        rgba(0x18, 0x18, 0x18, 246)
     } else {
         rgba(0xFF, 0xFF, 0xFF, 246)
     };
@@ -336,7 +349,7 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
 /// dedicated `liquid-rust` slab behind each sub-section.
 pub fn nested_card_frame(p: &Palette) -> egui::Frame {
     let fill = if p.dark {
-        rgba(0x19, 0x21, 0x30, 136)
+        Color32::from_rgb(0x21, 0x21, 0x24)
     } else {
         Color32::WHITE
     };
@@ -349,7 +362,7 @@ pub fn nested_card_frame(p: &Palette) -> egui::Frame {
 
 pub fn modal_frame(p: &Palette) -> egui::Frame {
     let fill = if p.dark {
-        rgba(0x1B, 0x20, 0x2A, 240)
+        rgba(0x18, 0x18, 0x18, 248)
     } else {
         rgba(0xFF, 0xFF, 0xFF, 248)
     };

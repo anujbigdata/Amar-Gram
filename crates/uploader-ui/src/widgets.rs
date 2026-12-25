@@ -551,7 +551,7 @@ pub fn pill_search_input_id(
 
     let radius = CornerRadius::same(19);
     let well_fill = if p.dark {
-        Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x1A, 138)
+        Color32::from_rgb(0x21, 0x21, 0x24)
     } else {
         Color32::from_rgb(0xF1, 0xF1, 0xF3)
     };
@@ -690,7 +690,7 @@ pub fn paint_unread_badge_cutout(
     }
     let bg = if muted {
         if p.dark {
-            Color32::from_rgba_unmultiplied(0x52, 0x5D, 0x6F, 232)
+            Color32::from_rgb(0x3B, 0x3F, 0x47)
         } else {
             Color32::from_rgba_unmultiplied(0x8D, 0x99, 0xAA, 236)
         }
@@ -701,7 +701,7 @@ pub fn paint_unread_badge_cutout(
     painter.rect_filled(rect, radius, bg);
     if cutout_color.is_none() {
         let rim = if p.dark {
-            Color32::from_rgba_unmultiplied(0x0D, 0x12, 0x1B, 175)
+            Color32::from_rgb(0x18, 0x18, 0x18)
         } else {
             Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 195)
         };
@@ -787,7 +787,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
     let fill = motion::lerp_color(
         motion::lerp_color(
             if p.dark {
-                Color32::TRANSPARENT
+                Color32::from_rgb(0x21, 0x21, 0x24)
             } else {
                 Color32::from_rgb(0xF1, 0xF1, 0xF3)
             },
@@ -806,7 +806,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
         painter.rect_stroke(
             draw_rect,
             CornerRadius::same(14),
-            Stroke::new(1.0, motion::with_alpha(p.accent, 0.45 * sel_t)),
+            Stroke::new(1.0, motion::with_alpha(p.accent, 0.32 * sel_t)),
             StrokeKind::Inside,
         );
     }
@@ -857,7 +857,11 @@ pub fn segmented<T: Copy + PartialEq>(
         vec2(segment_w, rect.height()),
     )
     .shrink(3.0);
-    let pill_fill = if p.dark { p.card_hover } else { Color32::WHITE };
+    let pill_fill = if p.dark {
+        Color32::from_rgb(0x23, 0x31, 0x32)
+    } else {
+        Color32::WHITE
+    };
     painter.rect_filled(pill_rect, CornerRadius::same(6), pill_fill);
     painter.rect_stroke(
         pill_rect,
@@ -1086,12 +1090,12 @@ pub fn paint_avatar(
 ) {
     let palette = if p.dark {
         [
-            Color32::from_rgb(0x2B, 0x95, 0xEC),
+            Color32::from_rgb(0x4A, 0xA8, 0xDE),
             Color32::from_rgb(0x6D, 0x72, 0xE6),
-            Color32::from_rgb(0x29, 0xBA, 0x6E),
+            Color32::from_rgb(0x36, 0xB5, 0xC2),
             Color32::from_rgb(0xE0, 0x8A, 0x35),
             Color32::from_rgb(0xD6, 0x5B, 0x96),
-            Color32::from_rgb(0x30, 0xB2, 0xAE),
+            Color32::from_rgb(0x52, 0x8E, 0xD8),
         ]
     } else {
         [

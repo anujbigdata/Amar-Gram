@@ -12,6 +12,7 @@ uploader-engine.workspace = true
 uploader-win-glass.workspace = true
 eframe.workspace = true
 egui.workspace = true
+egui-pop-phosphor.workspace = true
 rfd = "0.15"
 open = "5"
 tracing.workspace = true

@@ -80,7 +80,137 @@ impl SidebarTab {
 enum WorkspaceTab {
     Upload,
     ChatFiles,
-    Downloads,
+}
+
+impl WorkspaceTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Upload => 0,
+            Self::ChatFiles => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WorkspaceAnimState {
+    last_sidebar_tab: SidebarTab,
+    sidebar_tab_dir: f32,
+    last_folder: Option<i32>,
+    last_workspace_tab: WorkspaceTab,
+    workspace_tab_dir: f32,
+    sidebar_resize_dirty: bool,
+}
+
+impl WorkspaceAnimState {
+    fn new(initial_sidebar_tab: SidebarTab) -> Self {
+        Self {
+            last_sidebar_tab: initial_sidebar_tab,
+            sidebar_tab_dir: 1.0,
+            last_folder: None,
+            last_workspace_tab: WorkspaceTab::Upload,
+            workspace_tab_dir: 1.0,
+            sidebar_resize_dirty: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DownloadPopupState {
+    tracked_ids: Vec<u64>,
+    awaiting_since: Option<(Instant, u64)>,
+    dismiss_at: Option<Instant>,
+    expanded: bool,
+}
+
+impl Default for DownloadPopupState {
+    fn default() -> Self {
+        Self {
+            tracked_ids: Vec::new(),
+            awaiting_since: None,
+            dismiss_at: None,
+            expanded: true,
+        }
+    }
+}
+
+impl DownloadPopupState {
+    fn note_requested(&mut self, resume_id: Option<u64>, downloads: &[DownloadItem], now: Instant) {
+        self.dismiss_at = None;
+        if let Some(id) = resume_id {
+            if !self.tracked_ids.contains(&id) {
+                self.tracked_ids.push(id);
+            }
+            self.awaiting_since = None;
+        } else {
+            let max_id = downloads.iter().map(|d| d.id).max().unwrap_or(0);
+            self.awaiting_since = Some((now, max_id));
+        }
+    }
+
+    fn sync(&mut self, downloads: &[DownloadItem], now: Instant) {
+        for item in downloads {
+            if matches!(
+                item.status,
+                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Waiting
+            ) && !self.tracked_ids.contains(&item.id)
+            {
+                self.tracked_ids.push(item.id);
+                self.dismiss_at = None;
+            }
+        }
+
+        if let Some((since, baseline_max_id)) = self.awaiting_since {
+            let mut saw_new = false;
+            for item in downloads {
+                if item.id > baseline_max_id {
+                    saw_new = true;
+                    if !self.tracked_ids.contains(&item.id) {
+                        self.tracked_ids.push(item.id);
+                        self.dismiss_at = None;
+                    }
+                }
+            }
+            if saw_new || now.saturating_duration_since(since) > Duration::from_secs(2) {
+                self.awaiting_since = None;
+            }
+        }
+
+        self.tracked_ids
+            .retain(|id| downloads.iter().any(|d| d.id == *id));
+
+        if self.tracked_ids.is_empty() {
+            self.dismiss_at = None;
+            return;
+        }
+
+        let any_unfinished = self.tracked_ids.iter().any(|id| {
+            downloads
+                .iter()
+                .find(|d| d.id == *id)
+                .is_some_and(|d| d.status != DownloadStatus::Completed)
+        });
+
+        if any_unfinished || self.awaiting_since.is_some() {
+            self.dismiss_at = None;
+        } else {
+            self.dismiss_at
+                .get_or_insert_with(|| now + Duration::from_millis(900));
+        }
+    }
+
+    fn is_open(&self, now: Instant) -> bool {
+        !self.tracked_ids.is_empty() && self.dismiss_at.is_none_or(|until| now < until)
+    }
+
+    fn settle_closed(&mut self) {
+        self.tracked_ids.clear();
+        self.awaiting_since = None;
+        self.dismiss_at = None;
+    }
+
+    fn is_ticking(&self) -> bool {
+        self.awaiting_since.is_some() || !self.tracked_ids.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +320,8 @@ pub struct UploaderApp {
     username_draft: String,
     username_local_error: Option<String>,
     username_submit_pending: bool,
+    anim: WorkspaceAnimState,
+    download_popup: DownloadPopupState,
 }
 
 /// Theme used for the first frame. `AMARGRAM_THEME` lets QA and the screenshot
@@ -263,6 +395,8 @@ impl UploaderApp {
             show_joined: prefs.show_joined,
             selected_folder: None,
             sidebar_tab: SidebarTab::Messages,
+            anim: WorkspaceAnimState::new(SidebarTab::Messages),
+            download_popup: DownloadPopupState::default(),
             filter_popover_open: false,
             workspace_tab: WorkspaceTab::Upload,
             last_workspace_tab: WorkspaceTab::Upload,
@@ -272,7 +406,7 @@ impl UploaderApp {
             last_loaded_files_key: None,
             inspector_open: prefs.inspector_open && cc.egui_ctx.content_rect().width() >= 1220.0,
             sidebar_open: prefs.sidebar_open,
-            sidebar_width: prefs.sidebar_width.clamp(240.0, 520.0),
+            sidebar_width: prefs.sidebar_width.clamp(240.0, 560.0),
             help_open: false,
             confirm_logout: false,
             confirm_clear: false,
@@ -577,11 +711,16 @@ impl UploaderApp {
         if let Some(tab) = std::env::var("AMARGRAM_QA_TAB").ok().as_deref() {
             let next_tab = match tab {
                 "chat_files" => WorkspaceTab::ChatFiles,
-                "downloads" => WorkspaceTab::Downloads,
                 _ => WorkspaceTab::Upload,
             };
             self.workspace_tab = next_tab;
             self.last_workspace_tab = next_tab;
+            self.anim.last_workspace_tab = next_tab;
+        }
+        if std::env::var("AMARGRAM_QA_DOWNLOAD_POPUP").ok().as_deref() == Some("0") {
+            self.snapshot
+                .downloads
+                .retain(|d| d.status == DownloadStatus::Completed);
         }
         if let Some(stab) = std::env::var("AMARGRAM_QA_SIDEBAR_TAB").ok().as_deref() {
             self.sidebar_tab = match stab {
@@ -590,6 +729,7 @@ impl UploaderApp {
                 "profile" => SidebarTab::Profile,
                 _ => SidebarTab::Messages,
             };
+            self.anim.last_sidebar_tab = self.sidebar_tab;
         }
     }
 
@@ -652,6 +792,8 @@ impl UploaderApp {
                 if !next.auth.is_authenticated() {
                     self.avatar_texture = None;
                     self.sidebar_tab = SidebarTab::Messages;
+                    self.anim.last_sidebar_tab = SidebarTab::Messages;
+                    self.download_popup = DownloadPopupState::default();
                 }
             }
             self.form_error = None;
@@ -1157,6 +1299,8 @@ impl eframe::App for UploaderApp {
 
         if self.snapshot.auth.is_authenticated() {
             self.ensure_chat_files_loaded();
+            self.download_popup
+                .sync(&self.snapshot.downloads, Instant::now());
             self.workspace(ui);
         } else {
             self.login(ui);
@@ -1190,7 +1334,8 @@ impl eframe::App for UploaderApp {
             || self.caption_dirty_at.is_some()
             || !self.global_search_dispatched
             || (self.snapshot.queue_running && self.snapshot.active_count() > 0)
-            || self.snapshot.active_download_count() > 0;
+            || self.snapshot.active_download_count() > 0
+            || self.download_popup.is_ticking();
         if needs_timer_tick {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
@@ -1219,7 +1364,7 @@ impl UploaderApp {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             let card_fill = if p.dark {
-                                Color32::from_rgba_unmultiplied(0x2B, 0x31, 0x37, 150)
+                                Color32::from_rgba_unmultiplied(0x18, 0x18, 0x18, 240)
                             } else {
                                 Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 236)
                             };
@@ -1291,7 +1436,7 @@ impl UploaderApp {
             se: 0,
         };
         let hero_bg = motion::lerp_color(
-            Color32::from_rgb(0x0D, 0x10, 0x15),
+            Color32::from_rgb(0x21, 0x21, 0x24),
             Color32::from_rgb(0xF1, 0xF1, 0xF3),
             self.last_theme_t,
         );
@@ -1970,12 +2115,14 @@ fn hero_feature(ui: &mut egui::Ui, p: &Palette, icon: Icon, title: &str, body: &
 }
 
 fn paint_subtle_ambient(ui: &egui::Ui, p: &Palette, rect: egui::Rect) {
+    if p.dark {
+        return;
+    }
     let painter = ui.painter();
-    let alpha_top = if p.dark { 10 } else { 7 };
     painter.circle_filled(
         pos2(rect.center().x - 180.0, rect.center().y - 140.0),
         280.0,
-        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha_top),
+        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 7),
     );
 }
 
@@ -2127,14 +2274,9 @@ impl UploaderApp {
         } else {
             0.0
         };
+        let sidebar_max = sidebar_max_width(available_w, win_w);
         let show_inspector =
-            self.inspector_open && available_w >= sidebar_w + INSPECTOR_WIDTH + MIN_CENTER_WIDTH;
-        let reserved = if show_inspector { INSPECTOR_WIDTH } else { 0.0 };
-        let sidebar_max = if win_w < 500.0 {
-            480.0
-        } else {
-            (available_w - reserved - MIN_CENTER_WIDTH).clamp(304.0, 480.0)
-        };
+            self.inspector_open && available_w >= sidebar_w + INSPECTOR_WIDTH + 460.0;
 
         self.sync_global_file_search(ui.ctx());
         self.workspace_glass = WorkspaceGlassLayout::default();
@@ -2149,6 +2291,8 @@ impl UploaderApp {
             && let Some(anchor) = filter_anchor
         {
             self.folder_filter_popover(ui.ctx(), &p, anchor);
+        } else {
+            motion::reset(ui.ctx(), Id::unique("filter-popover-anim"));
         }
     }
 
@@ -2162,7 +2306,7 @@ impl UploaderApp {
         let mut filter_anchor = None;
         let rail_frame = Frame::new()
             .fill(if p.dark {
-                Color32::from_rgba_unmultiplied(0x09, 0x0D, 0x16, 110)
+                Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 240)
             } else {
                 Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 224)
             })
@@ -2265,7 +2409,7 @@ impl UploaderApp {
                     let fill = motion::lerp_color(
                         motion::lerp_color(
                             if p.dark {
-                                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 18)
+                                Color32::from_rgb(0x21, 0x21, 0x24)
                             } else {
                                 Color32::from_rgb(0xF1, 0xF1, 0xF3)
                             },
@@ -2304,11 +2448,21 @@ impl UploaderApp {
     }
 
     fn folder_filter_popover(&mut self, ctx: &egui::Context, p: &Palette, anchor: egui::Rect) {
+        let enter_t = motion::transition_enter(
+            ctx,
+            Id::unique("filter-popover-anim"),
+            1.0,
+            0.0,
+            0.16,
+            Curve::EaseOutStrong,
+        );
+        let y_shift = (1.0 - enter_t) * 10.0;
         let area_resp = egui::Area::new(Id::unique("folder-filter-popover"))
             .order(Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(pos2(anchor.right() + 10.0, anchor.bottom()))
+            .fixed_pos(pos2(anchor.right() + 10.0, anchor.bottom() + y_shift))
             .show(ctx, |ui| {
+                ui.multiply_opacity(enter_t);
                 theme::modal_frame(p)
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
@@ -2420,102 +2574,245 @@ impl UploaderApp {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, p: &Palette, max_width: f32) {
-        let mut open = self.sidebar_open;
+        let drawer_t = motion::transition_bool(
+            ui.ctx(),
+            Id::unique("sidebar-drawer-anim"),
+            self.sidebar_open,
+            0.22,
+            Curve::Drawer,
+        );
+        if drawer_t <= 0.01 && !self.sidebar_open {
+            if self.anim.sidebar_resize_dirty {
+                self.anim.sidebar_resize_dirty = false;
+                self.save_prefs();
+            }
+            return;
+        }
+
+        let max_width = max_width.max(304.0);
+        // Tight 2px right margin places the visible card border directly inside
+        // egui's 7px resize grab band so dragging the right edge responds reliably.
         let outer_frame = Frame::new()
             .fill(Color32::TRANSPARENT)
             .inner_margin(Margin {
                 left: 4,
-                right: 6,
+                right: 2,
                 top: 10,
                 bottom: 10,
             });
+        let animating = !self.sidebar_open || drawer_t < 0.995;
+        let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+
+        if animating {
+            let anim_w = (self.sidebar_width.clamp(304.0, max_width) * drawer_t).max(28.0);
+            egui::Panel::left("destinations-anim")
+                .resizable(false)
+                .exact_size(anim_w)
+                .show_separator_line(false)
+                .frame(outer_frame)
+                .show(ui, |ui| {
+                    ui.multiply_opacity(drawer_t);
+                    self.sidebar_panel_contents(ui, p, false);
+                });
+            return;
+        }
+
         let panel_resp = egui::Panel::left("destinations")
             .resizable(true)
-            .default_size(self.sidebar_width.clamp(304.0, 480.0))
+            .default_size(self.sidebar_width.clamp(304.0, max_width))
             .min_size(304.0)
             .max_size(max_width)
             .show_separator_line(false)
             .frame(outer_frame)
-            .show_collapsible(ui, &mut open, |ui| {
-                let card_rect = ui.max_rect();
-                self.workspace_glass.sidebar_panel = Some(card_rect);
-
-                let glass_fill = if p.dark {
-                    Color32::from_rgba_unmultiplied(0x10, 0x15, 0x21, 112)
-                } else {
-                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
-                };
-                ui.painter()
-                    .rect_filled(card_rect, CornerRadius::same(18), glass_fill);
-                ui.painter().rect_stroke(
-                    card_rect,
-                    CornerRadius::same(18),
-                    Stroke::new(1.0, p.stroke_strong),
-                    StrokeKind::Inside,
-                );
-                theme::paint_top_specular(ui.painter(), card_rect, 18.0, p.highlight);
-
-                let inner_rect = card_rect.shrink2(vec2(12.0, 12.0));
-                let mut inner_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(inner_rect)
-                        .layout(Layout::top_down(Align::LEFT)),
-                );
-
-                self.sidebar_top_header(&mut inner_ui, p);
-
-                if matches!(
-                    self.sidebar_tab,
-                    SidebarTab::Messages | SidebarTab::Contacts
-                ) {
-                    let hint = match self.sidebar_tab {
-                        SidebarTab::Messages => "Search",
-                        SidebarTab::Contacts => "Search contacts",
-                        SidebarTab::Settings | SidebarTab::Profile => "",
-                    };
-                    let (search_response, search_rect) = widgets::pill_search_input_id(
-                        &mut inner_ui,
-                        p,
-                        "sidebar_search_edit",
-                        &mut self.search,
-                        hint,
-                    );
-                    self.workspace_glass.search_pill = Some(search_rect);
-                    if self.sidebar_tab == SidebarTab::Messages
-                        && search_response.lost_focus()
-                        && inner_ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        self.search_now();
-                    }
-                    inner_ui.add_space(10.0);
-                }
-
-                // Extend lists right down behind the floating glass bottom dock
-                // (with bottom scroll padding so the last item clears the capsule).
-                let scroll_h = (card_rect.bottom() - 12.0 - inner_ui.cursor().top()).max(96.0);
-                match self.sidebar_tab {
-                    SidebarTab::Contacts => self.sidebar_contacts_view(&mut inner_ui, p, scroll_h),
-                    SidebarTab::Messages => self.sidebar_messages_view(&mut inner_ui, p, scroll_h),
-                    SidebarTab::Settings => self.sidebar_settings_view(&mut inner_ui, p, scroll_h),
-                    SidebarTab::Profile => self.sidebar_profile_view(&mut inner_ui, p, scroll_h),
-                }
-
-                let dock_rect = egui::Rect::from_min_max(
-                    pos2(card_rect.left() + 10.0, card_rect.bottom() - 64.0),
-                    pos2(card_rect.right() - 10.0, card_rect.bottom() - 10.0),
-                );
-                self.sidebar_bottom_dock(inner_ui.ctx(), p, dock_rect);
+            .show(ui, |ui| {
+                self.sidebar_panel_contents(ui, p, true);
             });
-        self.sidebar_open = open;
-        if let Some(resp) = panel_resp.as_ref() {
-            let new_w = resp.response.rect.width();
-            if (new_w - self.sidebar_width).abs() > 1.0 && resp.response.drag_stopped() {
-                self.sidebar_width = new_w;
-                self.save_prefs();
-            } else {
-                self.sidebar_width = new_w;
+
+        let new_w = panel_resp.response.rect.width().clamp(304.0, max_width);
+        if (new_w - self.sidebar_width).abs() > 0.5 {
+            self.sidebar_width = new_w;
+            self.anim.sidebar_resize_dirty = true;
+        }
+        if self.anim.sidebar_resize_dirty && !pointer_down {
+            self.anim.sidebar_resize_dirty = false;
+            self.save_prefs();
+        }
+    }
+
+    fn sidebar_panel_contents(&mut self, ui: &mut egui::Ui, p: &Palette, interactive_edge: bool) {
+        let card_rect = ui.max_rect();
+        ui.expand_to_include_rect(card_rect);
+        self.workspace_glass.sidebar_panel = Some(card_rect);
+
+        let glass_fill = if p.dark {
+            Color32::from_rgba_unmultiplied(0x18, 0x18, 0x18, 240)
+        } else {
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
+        };
+        ui.painter()
+            .rect_filled(card_rect, CornerRadius::same(18), glass_fill);
+        ui.painter().rect_stroke(
+            card_rect,
+            CornerRadius::same(18),
+            Stroke::new(1.0, p.stroke_strong),
+            StrokeKind::Inside,
+        );
+        theme::paint_top_specular(ui.painter(), card_rect, 18.0, p.highlight);
+
+        if interactive_edge {
+            let edge_hovered = ui.ctx().input(|i| {
+                i.pointer.hover_pos().is_some_and(|pos| {
+                    pos.y >= card_rect.top() + 18.0
+                        && pos.y <= card_rect.bottom() - 18.0
+                        && (pos.x - card_rect.right()).abs() <= 7.0
+                })
+            });
+            let handle_t = motion::transition_bool(
+                ui.ctx(),
+                Id::unique("sidebar-edge-grab-hint"),
+                edge_hovered,
+                0.14,
+                Curve::EaseOutStrong,
+            );
+            if handle_t > 0.02 {
+                let pill_rect = egui::Rect::from_center_size(
+                    pos2(card_rect.right() - 1.5, card_rect.center().y),
+                    vec2(3.0, 28.0 + 18.0 * handle_t),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(2),
+                    motion::with_alpha(p.accent, 0.72 * handle_t),
+                );
             }
         }
+
+        let inner_rect = card_rect.shrink2(vec2(12.0, 12.0));
+        let mut inner_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+
+        self.sidebar_top_header(&mut inner_ui, p);
+
+        if self.sidebar_tab != self.anim.last_sidebar_tab {
+            let prev_idx = SidebarTab::ALL
+                .iter()
+                .position(|t| *t == self.anim.last_sidebar_tab)
+                .unwrap_or(1) as f32;
+            let next_idx = SidebarTab::ALL
+                .iter()
+                .position(|t| *t == self.sidebar_tab)
+                .unwrap_or(1) as f32;
+            self.anim.sidebar_tab_dir = if next_idx >= prev_idx { 1.0 } else { -1.0 };
+            self.anim.last_sidebar_tab = self.sidebar_tab;
+            motion::reset(inner_ui.ctx(), Id::unique("sidebar-tab-transition"));
+        }
+
+        if self.selected_folder != self.anim.last_folder {
+            self.anim.last_folder = self.selected_folder;
+            motion::reset(inner_ui.ctx(), Id::unique("sidebar-folder-transition"));
+        }
+
+        let has_search = matches!(
+            self.sidebar_tab,
+            SidebarTab::Messages | SidebarTab::Contacts
+        );
+        let search_t = motion::transition_bool(
+            inner_ui.ctx(),
+            Id::unique("sidebar-search-expand"),
+            has_search,
+            0.20,
+            Curve::EaseOutStrong,
+        );
+        if search_t > 0.01 {
+            let slot_h = 48.0 * search_t;
+            let (slot_rect, _) = inner_ui
+                .allocate_exact_size(vec2(inner_ui.available_width(), slot_h), Sense::hover());
+            let mut search_ui = inner_ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(slot_rect)
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            search_ui.set_clip_rect(slot_rect.intersect(inner_ui.clip_rect()));
+            search_ui.multiply_opacity(search_t);
+            let hint = match self.sidebar_tab {
+                SidebarTab::Messages => "Search",
+                SidebarTab::Contacts => "Search contacts",
+                SidebarTab::Settings | SidebarTab::Profile => "",
+            };
+            let (search_response, search_rect) = widgets::pill_search_input_id(
+                &mut search_ui,
+                p,
+                "sidebar_search_edit",
+                &mut self.search,
+                hint,
+            );
+            self.workspace_glass.search_pill = if search_t > 0.85 {
+                Some(search_rect)
+            } else {
+                None
+            };
+            if self.sidebar_tab == SidebarTab::Messages
+                && search_response.lost_focus()
+                && search_ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                self.search_now();
+            }
+        } else {
+            self.workspace_glass.search_pill = None;
+        }
+
+        let tab_enter = motion::transition_enter(
+            inner_ui.ctx(),
+            Id::unique("sidebar-tab-transition"),
+            1.0,
+            0.0,
+            0.22,
+            Curve::EaseOutStrong,
+        );
+        let folder_enter = motion::transition_enter(
+            inner_ui.ctx(),
+            Id::unique("sidebar-folder-transition"),
+            1.0,
+            0.0,
+            0.18,
+            Curve::EaseOutStrong,
+        );
+
+        // Extend lists right down behind the floating glass bottom dock
+        // (with bottom scroll padding so the last item clears the capsule).
+        let scroll_top = inner_ui.cursor().top();
+        let scroll_h = (card_rect.bottom() - 12.0 - scroll_top).max(96.0);
+        let content_rect = egui::Rect::from_min_max(
+            pos2(inner_rect.left(), scroll_top),
+            pos2(inner_rect.right(), card_rect.bottom() - 12.0),
+        );
+        let shift = vec2(
+            (1.0 - tab_enter) * 16.0 * self.anim.sidebar_tab_dir,
+            (1.0 - folder_enter) * 6.0,
+        );
+        let mut view_ui = inner_ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content_rect.translate(shift))
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        view_ui.set_clip_rect(content_rect.intersect(inner_ui.clip_rect()));
+        view_ui.multiply_opacity((0.35 + 0.65 * tab_enter) * (0.60 + 0.40 * folder_enter));
+
+        match self.sidebar_tab {
+            SidebarTab::Contacts => self.sidebar_contacts_view(&mut view_ui, p, scroll_h),
+            SidebarTab::Messages => self.sidebar_messages_view(&mut view_ui, p, scroll_h),
+            SidebarTab::Settings => self.sidebar_settings_view(&mut view_ui, p, scroll_h),
+            SidebarTab::Profile => self.sidebar_profile_view(&mut view_ui, p, scroll_h),
+        }
+
+        let dock_rect = egui::Rect::from_min_max(
+            pos2(card_rect.left() + 10.0, card_rect.bottom() - 64.0),
+            pos2(card_rect.right() - 10.0, card_rect.bottom() - 10.0),
+        );
+        self.sidebar_bottom_dock(inner_ui.ctx(), p, dock_rect);
     }
 
     fn sidebar_top_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2552,19 +2849,6 @@ impl UploaderApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if widgets::icon_button_sized(
-                    ui,
-                    p,
-                    Icon::Sidebar,
-                    "Collapse sidebar  (Ctrl+B)",
-                    28.0,
-                    p.muted,
-                )
-                .clicked()
-                {
-                    self.sidebar_open = false;
-                    self.save_prefs();
-                }
                 match self.sidebar_tab {
                     SidebarTab::Messages => {
                         let create_enabled =
@@ -2842,6 +3126,311 @@ impl UploaderApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
 
+                if p.dark {
+                    // Telegram Dark Settings layout: centered avatar with camera badge +
+                    // centered identity header, followed by #212124 grouped card sections.
+                    if let Some(account) = self.snapshot.account.clone() {
+                        ui.add_space(4.0);
+                        ui.vertical_centered(|ui| {
+                            let updating = self.snapshot.profile_updating;
+                            let sense = if updating {
+                                Sense::hover()
+                            } else {
+                                Sense::click()
+                            };
+                            let (av_rect, av_resp) =
+                                ui.allocate_exact_size(Vec2::splat(76.0), sense);
+                            let av_hover = motion::transition_bool(
+                                ui.ctx(),
+                                av_resp.id.with("hover"),
+                                av_resp.hovered() && !updating,
+                                0.12,
+                                Curve::EaseOutStrong,
+                            );
+                            if av_hover > 0.01 {
+                                ui.painter().circle_stroke(
+                                    av_rect.center(),
+                                    38.5,
+                                    Stroke::new(2.0, motion::with_alpha(p.accent, 0.75 * av_hover)),
+                                );
+                            }
+                            self.paint_account_avatar(
+                                ui.painter(),
+                                p,
+                                av_rect.center(),
+                                72.0,
+                                &account.name,
+                            );
+                            let badge_center = av_rect.right_bottom() - vec2(12.0, 12.0);
+                            ui.painter().circle_filled(
+                                badge_center,
+                                12.5,
+                                Color32::from_rgb(0x18, 0x18, 0x18),
+                            );
+                            ui.painter().circle_filled(badge_center, 10.5, p.accent);
+                            icons::paint_centered(
+                                ui.painter(),
+                                badge_center,
+                                12.0,
+                                Icon::Camera,
+                                Color32::WHITE,
+                                1.6,
+                            );
+                            if av_resp.on_hover_text("Set profile photo").clicked() && !updating {
+                                self.pick_profile_photo();
+                            }
+
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&account.name)
+                                        .font(theme::semibold(17.0))
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            );
+                            let detail =
+                                match (account.phone.as_deref(), account.username.as_deref()) {
+                                    (Some(ph), Some(u)) => format!("{ph} · @{u}"),
+                                    (Some(ph), None) => ph.to_string(),
+                                    (None, Some(u)) => format!("@{u}"),
+                                    (None, None) => "Telegram account".to_string(),
+                                };
+                            ui.add(
+                                egui::Label::new(RichText::new(detail).size(11.5).color(p.muted))
+                                    .truncate(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+
+                    // Primary grouped dark settings card
+                    let g1 = theme::nested_card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if self.snapshot.account.is_some() {
+                            if settings_action_row(
+                                ui,
+                                p,
+                                Icon::User,
+                                Color32::from_rgb(0x2B, 0x95, 0xEC),
+                                "Account",
+                                "Number, Username, Photo",
+                            ) {
+                                self.sidebar_tab = SidebarTab::Profile;
+                            }
+                            ui.add_space(7.0);
+                            widgets::divider(ui, p);
+                            ui.add_space(7.0);
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut dark = self.theme == ThemeMode::Dark;
+                                let sw = widgets::toggle_switch(ui, p, &mut dark);
+                                if sw.changed() {
+                                    self.toggle_theme(&ctx, sw.rect.center());
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    settings_icon_chip_round(
+                                        ui,
+                                        Icon::Sun,
+                                        Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Dark appearance")
+                                                    .font(theme::semibold(13.0))
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Toggle light / dark")
+                                                    .size(11.0)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                });
+                            });
+                        });
+                        ui.add_space(7.0);
+                        widgets::divider(ui, p);
+                        ui.add_space(7.0);
+
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut open = self.inspector_open;
+                                if widgets::toggle_switch(ui, p, &mut open).changed() {
+                                    self.inspector_open = open;
+                                    self.save_prefs();
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    settings_icon_chip_round(
+                                        ui,
+                                        Icon::Sliders,
+                                        Color32::from_rgb(0x5E, 0x6A, 0xDF),
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Upload settings drawer")
+                                                    .font(theme::semibold(13.0))
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Delivery & caption inspector")
+                                                    .size(11.0)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                });
+                            });
+                        });
+                        ui.add_space(7.0);
+                        widgets::divider(ui, p);
+                        ui.add_space(7.0);
+
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut show = self.show_joined;
+                                if widgets::toggle_switch(ui, p, &mut show).changed() {
+                                    self.show_joined = show;
+                                    self.save_prefs();
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    settings_icon_chip_round(
+                                        ui,
+                                        Icon::Chats,
+                                        Color32::from_rgb(0x25, 0xA6, 0xD9),
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Include joined chats")
+                                                    .font(theme::semibold(13.0))
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Non-owner groups & channels")
+                                                    .size(11.0)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                });
+                            });
+                        });
+                        ui.add_space(7.0);
+                        widgets::divider(ui, p);
+                        ui.add_space(7.0);
+
+                        ui.horizontal(|ui| {
+                            settings_icon_chip_round(
+                                ui,
+                                Icon::Folder,
+                                Color32::from_rgb(0x36, 0xB5, 0xC2),
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new("Data and Storage")
+                                        .font(theme::semibold(13.0))
+                                        .color(p.text),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            self.snapshot.download_dir.display().to_string(),
+                                        )
+                                        .size(10.8)
+                                        .color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(self.snapshot.download_dir.display().to_string());
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if widgets::secondary_button(
+                                ui,
+                                p,
+                                "Change folder",
+                                Some(Icon::Folder),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.pick_download_folder();
+                            }
+                            if widgets::ghost_button(ui, p, "Data folder").clicked() {
+                                self.open_data_folder();
+                            }
+                        });
+                    });
+                    theme::paint_top_specular(ui.painter(), g1.response.rect, 12.0, p.highlight);
+
+                    // Secondary grouped card: About + Sign out
+                    let g2 = theme::nested_card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if settings_action_row(
+                            ui,
+                            p,
+                            Icon::Info,
+                            Color32::from_rgb(0x8B, 0x6C, 0xE8),
+                            "About Amar Gram",
+                            "Version & local storage details",
+                        ) {
+                            self.help_open = true;
+                        }
+                        ui.add_space(7.0);
+                        widgets::divider(ui, p);
+                        ui.add_space(7.0);
+                        ui.horizontal(|ui| {
+                            settings_icon_chip_round(ui, Icon::Logout, p.danger);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(
+                                    RichText::new("Session")
+                                        .font(theme::semibold(13.0))
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new("Sign out of this account")
+                                        .size(11.0)
+                                        .color(p.muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::danger_button(ui, p, "Sign out", true).clicked() {
+                                    self.confirm_logout = true;
+                                }
+                            });
+                        });
+                    });
+                    theme::paint_top_specular(ui.painter(), g2.response.rect, 12.0, p.highlight);
+
+                    ui.add_space(74.0);
+                    return;
+                }
+
                 if let Some(account) = self.snapshot.account.clone() {
                     let id_card = theme::nested_card_frame(p)
                         .inner_margin(Margin::symmetric(12, 10))
@@ -3109,24 +3698,7 @@ impl UploaderApp {
                         72.0,
                         &account.name,
                     );
-                    // Bottom-right camera badge prompting profile photo upload
-                    let badge_center = av_rect.right_bottom() - vec2(12.0, 12.0);
-                    let cutout = if p.dark {
-                        Color32::from_rgb(0x10, 0x15, 0x21)
-                    } else {
-                        Color32::WHITE
-                    };
-                    ui.painter().circle_filled(badge_center, 12.5, cutout);
-                    ui.painter().circle_filled(badge_center, 10.5, p.accent);
-                    icons::paint_centered(
-                        ui.painter(),
-                        badge_center,
-                        12.0,
-                        Icon::Camera,
-                        Color32::WHITE,
-                        1.6,
-                    );
-                    if av_resp.on_hover_text("Change profile photo").clicked() && !updating {
+                    if av_resp.on_hover_text("Set profile photo").clicked() && !updating {
                         self.pick_profile_photo();
                     }
 
@@ -3146,18 +3718,12 @@ impl UploaderApp {
                     } else if self.snapshot.auto_paused {
                         ("reconnecting…", p.warning)
                     } else {
-                        ("online", p.accent)
+                        ("online", if p.dark { p.muted } else { p.accent })
                     };
                     ui.label(RichText::new(status_text).size(12.0).color(status_color));
                 });
 
-                // 3 minimalist action tiles inspired by Telegram Light Profile
-                let saved_chat_id = self
-                    .snapshot
-                    .chats
-                    .iter()
-                    .find(|c| c.kind == ChatKind::Saved)
-                    .map(|c| c.id);
+                // 3 minimalist action tiles: Set Photo | Settings | Sign out
                 ui.horizontal(|ui| {
                     let avail = ui.available_width();
                     let spacing = 6.0;
@@ -3168,23 +3734,12 @@ impl UploaderApp {
                         ui,
                         p,
                         tile_w,
-                        Icon::Bookmark,
-                        "Saved",
-                        saved_chat_id.is_some(),
+                        Icon::Camera,
+                        "Set Photo",
+                        !self.snapshot.profile_updating,
                         p.text,
-                    ) && let Some(cid) = saved_chat_id
-                    {
-                        self.selected_folder = None;
-                        self.filter = ChatFilter::All;
-                        self.search.clear();
-                        self.sidebar_tab = SidebarTab::Messages;
-                        if self.workspace_tab == WorkspaceTab::Downloads {
-                            self.workspace_tab = WorkspaceTab::ChatFiles;
-                        }
-                        self.last_loaded_files_key = None;
-                        self.send(EngineCommand::SelectTarget { chat_id: cid });
-                        self.save_prefs();
-                        self.dirty.store(true, Ordering::Relaxed);
+                    ) {
+                        self.pick_profile_photo();
                     }
                     if profile_action_tile(ui, p, tile_w, Icon::Settings, "Settings", true, p.text)
                     {
@@ -3367,7 +3922,7 @@ impl UploaderApp {
                 let _dock_blocker = ui.allocate_rect(dock_rect, Sense::hover());
 
                 let dock_fill = if p.dark {
-                    Color32::from_rgba_unmultiplied(0x12, 0x18, 0x25, 138)
+                    Color32::from_rgba_unmultiplied(0x18, 0x18, 0x18, 242)
                 } else {
                     Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 236)
                 };
@@ -3383,6 +3938,32 @@ impl UploaderApp {
 
                 let inner = dock_rect.shrink(4.0);
                 let tab_w = (inner.width() / SidebarTab::ALL.len() as f32).max(40.0);
+                let selected_idx = SidebarTab::ALL
+                    .iter()
+                    .position(|t| *t == self.sidebar_tab)
+                    .unwrap_or(1) as f32;
+                let pill_pos = motion::spring(
+                    ui.ctx(),
+                    Id::unique("sidebar-dock-pill"),
+                    selected_idx,
+                    selected_idx,
+                    motion::SpringConfig::SNAPPY,
+                );
+                let active_pill_rect = egui::Rect::from_min_max(
+                    pos2(inner.left() + pill_pos * tab_w, inner.top()),
+                    pos2(inner.left() + (pill_pos + 1.0) * tab_w, inner.bottom()),
+                );
+                self.workspace_glass.tab_active_pill = Some(active_pill_rect);
+                ui.painter()
+                    .rect_filled(active_pill_rect, CornerRadius::same(23), p.accent_soft);
+                if p.dark {
+                    ui.painter().rect_stroke(
+                        active_pill_rect,
+                        CornerRadius::same(23),
+                        Stroke::new(1.0, motion::with_alpha(p.accent, 0.35)),
+                        StrokeKind::Inside,
+                    );
+                }
 
                 for (idx, tab) in SidebarTab::ALL.into_iter().enumerate() {
                     let item_rect = egui::Rect::from_min_max(
@@ -3390,9 +3971,6 @@ impl UploaderApp {
                         pos2(inner.left() + (idx + 1) as f32 * tab_w, inner.bottom()),
                     );
                     let active = self.sidebar_tab == tab;
-                    if active {
-                        self.workspace_glass.tab_active_pill = Some(item_rect);
-                    }
 
                     let resp = ui.interact(
                         item_rect,
@@ -3414,33 +3992,13 @@ impl UploaderApp {
                         Curve::EaseOutStrong,
                     );
 
-                    // Clean #EBF5FE pill for both hover and selection in Light mode,
-                    // without shrinking or flashing the container on click.
+                    // Subtle hover tint on inactive tabs without interrupting the gliding active pill.
                     if hover_t > 0.02 && !active {
-                        let hover_fill = if p.dark {
-                            motion::with_alpha(p.card_hover, 0.35 * hover_t)
-                        } else {
-                            motion::with_alpha(p.card_hover, hover_t)
-                        };
-                        ui.painter()
-                            .rect_filled(item_rect, CornerRadius::same(23), hover_fill);
-                    }
-                    if sel_t > 0.02 {
-                        let pill_fill = if p.dark {
-                            motion::with_alpha(p.accent_soft, 0.65 * sel_t)
-                        } else {
-                            motion::with_alpha(p.accent_soft, sel_t)
-                        };
-                        ui.painter()
-                            .rect_filled(item_rect, CornerRadius::same(23), pill_fill);
-                        if p.dark {
-                            ui.painter().rect_stroke(
-                                item_rect,
-                                CornerRadius::same(23),
-                                Stroke::new(1.0, motion::with_alpha(p.accent, 0.62 * sel_t)),
-                                StrokeKind::Inside,
-                            );
-                        }
+                        ui.painter().rect_filled(
+                            item_rect,
+                            CornerRadius::same(23),
+                            motion::with_alpha(p.card_hover, hover_t * 0.85),
+                        );
                     }
 
                     let rest_fg = if p.dark { p.muted } else { p.text };
@@ -3450,14 +4008,11 @@ impl UploaderApp {
                         p.accent,
                         sel_t,
                     );
-                    let icon_center = pos2(item_rect.center().x, item_rect.top() + 15.5);
+                    let icon_center =
+                        pos2(item_rect.center().x, item_rect.top() + 15.5 - sel_t * 1.0);
                     if tab == SidebarTab::Profile {
                         let badge_r = 9.5;
-                        let badge_fill = if p.dark {
-                            Color32::from_rgb(0x2B, 0x95, 0xEC)
-                        } else {
-                            p.accent
-                        };
+                        let badge_fill = if p.dark { p.info } else { p.accent };
                         if sel_t > 0.04 {
                             ui.painter().circle_stroke(
                                 icon_center,
@@ -3488,7 +4043,14 @@ impl UploaderApp {
                             );
                         }
                     } else {
-                        icons::paint_centered(ui.painter(), icon_center, 16.0, tab.icon(), fg, 1.7);
+                        icons::paint_centered_weighted(
+                            ui.painter(),
+                            icon_center,
+                            17.0,
+                            tab.icon(),
+                            fg,
+                            active || sel_t > 0.5,
+                        );
                     }
                     if tab == SidebarTab::Messages && unread_total > 0 {
                         widgets::paint_unread_badge_cutout(
@@ -3532,6 +4094,7 @@ impl UploaderApp {
     fn center(&mut self, ui: &mut egui::Ui, p: &Palette, available_w: f32, show_inspector: bool) {
         let frame = workspace_frame(p, 18);
         let _ = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let center_rect = ui.max_rect();
             let destination = self.selected_destination();
 
             // Header row: Full destination name + subtitle + quick inspector & theme controls.
@@ -3542,7 +4105,6 @@ impl UploaderApp {
                     None => match self.workspace_tab {
                         WorkspaceTab::Upload => "Upload queue".to_string(),
                         WorkspaceTab::ChatFiles => "Chat files".to_string(),
-                        WorkspaceTab::Downloads => "Downloads".to_string(),
                     },
                 };
                 let subtitle = match &destination {
@@ -3647,7 +4209,7 @@ impl UploaderApp {
                 vec2(ui.available_width(), 36.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    let seg_w = 324.0_f32.min(ui.available_width());
+                    let seg_w = 236.0_f32.min(ui.available_width());
                     ui.allocate_ui_with_layout(
                         vec2(seg_w, 36.0),
                         Layout::left_to_right(Align::Center),
@@ -3660,10 +4222,15 @@ impl UploaderApp {
                                 &[
                                     ("Upload", WorkspaceTab::Upload),
                                     ("Chat Files", WorkspaceTab::ChatFiles),
-                                    ("Downloads", WorkspaceTab::Downloads),
                                 ],
                             ) && tab != self.workspace_tab
                             {
+                                self.anim.workspace_tab_dir =
+                                    if tab.index() >= self.workspace_tab.index() {
+                                        1.0
+                                    } else {
+                                        -1.0
+                                    };
                                 self.workspace_tab = tab;
                                 self.tab_switched_at = Instant::now();
                             }
@@ -3673,7 +4240,14 @@ impl UploaderApp {
             );
 
             if self.workspace_tab != self.last_workspace_tab {
+                self.anim.workspace_tab_dir =
+                    if self.workspace_tab.index() >= self.last_workspace_tab.index() {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                 self.last_workspace_tab = self.workspace_tab;
+                self.anim.last_workspace_tab = self.workspace_tab;
                 motion::reset(ui.ctx(), Id::unique("workspace-tab-fade"));
             }
 
@@ -3682,19 +4256,31 @@ impl UploaderApp {
                 Id::unique("workspace-tab-fade"),
                 1.0,
                 0.0,
-                0.18,
+                0.20,
                 Curve::EaseOutStrong,
             );
-            ui.add_space(10.0 + (1.0 - tab_enter) * 5.0);
-            ui.multiply_opacity(0.65 + 0.35 * tab_enter);
+            ui.add_space(10.0);
+            let body_rect = ui.available_rect_before_wrap();
+            let slide = vec2((1.0 - tab_enter) * 18.0 * self.anim.workspace_tab_dir, 0.0);
+            let mut tab_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(body_rect.translate(slide))
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            tab_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+            tab_ui.multiply_opacity(0.40 + 0.60 * tab_enter);
 
-            self.network_banner(ui, p);
+            self.network_banner(&mut tab_ui, p);
 
             match self.workspace_tab {
-                WorkspaceTab::Upload => self.upload_tab(ui, p, destination.as_ref()),
-                WorkspaceTab::ChatFiles => self.chat_files_tab(ui, p, destination.as_ref()),
-                WorkspaceTab::Downloads => self.downloads_tab(ui, p, destination.as_ref()),
+                WorkspaceTab::Upload => self.upload_tab(&mut tab_ui, p, destination.as_ref()),
+                WorkspaceTab::ChatFiles => {
+                    self.chat_files_tab(&mut tab_ui, p, destination.as_ref())
+                }
             }
+
+            let ctx = ui.ctx().clone();
+            self.download_popup(&ctx, p, center_rect);
         });
     }
 
@@ -3837,6 +4423,7 @@ impl UploaderApp {
                             downloadable_count > 0,
                         );
                         if dl_all_btn.clicked() {
+                            self.note_download_requested(None);
                             self.send(EngineCommand::DownloadAllVisibleFiles);
                         }
                         if !self.snapshot.chat_files.is_empty() && downloadable_count == 0 {
@@ -4025,6 +4612,7 @@ impl UploaderApp {
             });
 
         if let Some(message_id) = download_msg_id {
+            self.note_download_requested(None);
             self.send(EngineCommand::DownloadFile {
                 chat_id: chat.id,
                 message_id,
@@ -4034,6 +4622,7 @@ impl UploaderApp {
             self.send(EngineCommand::PauseDownload { download_id });
         }
         if let Some(download_id) = resume_dl_id {
+            self.note_download_requested(Some(download_id));
             self.send(EngineCommand::ResumeDownload { download_id });
         }
         if let Some(path) = reveal_path
@@ -4052,206 +4641,340 @@ impl UploaderApp {
         }
     }
 
-    fn downloads_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        _destination: Option<&ChatSummary>,
-    ) {
-        let total = self.snapshot.downloads.len();
-        let active_downloading = self
-            .snapshot
-            .downloads
-            .iter()
-            .filter(|d| d.status.is_active())
-            .count();
-        let queued_dl = self
-            .snapshot
-            .downloads
-            .iter()
-            .filter(|d| d.status == DownloadStatus::Queued)
-            .count();
-        let active = active_downloading + queued_dl;
-        let waiting = self
-            .snapshot
-            .downloads
-            .iter()
-            .filter(|d| d.status == DownloadStatus::Waiting)
-            .count();
-        let paused = self
-            .snapshot
-            .downloads
-            .iter()
-            .filter(|d| d.status == DownloadStatus::Paused)
-            .count();
-        let completed = self.snapshot.completed_download_count();
-        let downloaded_bytes = self.snapshot.downloaded_bytes();
-        let total_bytes = self.snapshot.download_total_bytes();
-        let speed = self.snapshot.download_speed();
-        let progress = self.snapshot.overall_download_progress();
-        let percent_label = format_percent_label(
-            downloaded_bytes,
-            total_bytes,
-            total > 0 && completed == total,
-        );
+    fn note_download_requested(&mut self, resume_id: Option<u64>) {
+        self.download_popup
+            .note_requested(resume_id, &self.snapshot.downloads, Instant::now());
+    }
 
-        let card = theme::card_frame(p)
-            .inner_margin(Margin::symmetric(16, 14))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let dot_color = if active > 0 {
-                        p.accent
-                    } else if waiting > 0 || paused > 0 {
-                        p.warning
-                    } else if total > 0 && completed == total {
-                        p.success
-                    } else {
-                        p.muted
-                    };
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 4.0, dot_color);
-                    let headline = if active_downloading > 0 {
-                        format!("Downloading {}", files_word(active_downloading))
-                    } else if queued_dl > 0 {
-                        format!("{} queued for download", files_word(queued_dl))
-                    } else if waiting > 0 && !self.snapshot.network_online {
-                        "Offline · downloads held for auto-resume".to_string()
-                    } else if waiting > 0 {
-                        "Reconnecting downloads…".to_string()
-                    } else if total > 0 && completed == total {
-                        "All downloads saved".to_string()
-                    } else if paused > 0 {
-                        format!("Paused · {} waiting", files_word(paused))
-                    } else if total > 0 {
-                        format!("{} in download history", files_word(total))
-                    } else {
-                        "No downloads yet".to_string()
-                    };
-                    ui.label(
-                        RichText::new(headline)
-                            .font(theme::semibold(14.0))
-                            .color(p.text),
-                    );
-                    if speed > 1.0 {
-                        ui.label(
-                            RichText::new(format!("· {}", format_speed(speed)))
-                                .font(theme::tabular(11.5))
-                                .color(p.muted),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(percent_label)
-                                .font(theme::tabular(17.0))
-                                .color(if total == 0 { p.faint } else { p.text }),
-                        );
-                    });
-                });
-                ui.add_space(8.0);
-                widgets::progress_smooth(
-                    ui,
-                    p,
-                    Id::unique("downloads-overview-prog"),
-                    progress,
-                    if total > 0 && completed == total {
-                        p.success
-                    } else {
-                        p.accent
-                    },
-                    6.0,
-                    active > 0,
-                );
-                ui.add_space(7.0);
-                let byte_summary = if total == 0 {
-                    "No downloads queued yet".to_string()
-                } else {
-                    format!(
-                        "{} of {} saved · {} / {}",
-                        completed,
-                        files_word(total),
-                        format_bytes(downloaded_bytes),
-                        format_bytes(total_bytes),
-                    )
-                };
-                ui.label(RichText::new(byte_summary).size(11.0).color(p.muted));
-                ui.add_space(5.0);
-                let folder_label = format!("Folder: {}", self.snapshot.download_dir.display());
-                widgets::row_label_actions(
-                    ui,
-                    RichText::new(folder_label).size(11.0).color(p.muted),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if widgets::secondary_button(ui, p, "Open folder", Some(Icon::Folder), true)
-                            .clicked()
-                        {
-                            self.open_download_folder();
-                        }
-                        if widgets::ghost_button(ui, p, "Change folder").clicked() {
-                            self.pick_download_folder();
-                        }
-                        if completed > 0 && widgets::ghost_button(ui, p, "Clear saved").clicked() {
-                            self.send(EngineCommand::ClearCompletedDownloads);
-                        }
-                    },
-                );
-            });
-        theme::paint_top_specular(ui.painter(), card.response.rect, 12.0, p.highlight);
-        self.workspace_glass
-            .workspace_cards
-            .push(card.response.rect);
-        ui.add_space(10.0);
-
-        if total == 0 {
-            ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                widgets::icon(ui, p, Icon::Download, 34.0, p.faint);
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("No downloaded files yet")
-                        .font(theme::semibold(16.0))
-                        .color(p.text),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Open the Chat Files tab to browse and download files from any group or channel.")
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                ui.add_space(12.0);
-                if widgets::primary_button(ui, p, "Browse Chat Files", Some(Icon::Folder), true)
-                    .clicked()
-                {
-                    self.workspace_tab = WorkspaceTab::ChatFiles;
-                }
-            });
+    fn download_popup(&mut self, ctx: &egui::Context, p: &Palette, center_rect: egui::Rect) {
+        let now = Instant::now();
+        let should_show = self.download_popup.is_open(now);
+        let anim_id = Id::unique("download-popup-anim");
+        let popup_t =
+            motion::transition_bool(ctx, anim_id, should_show, 0.22, Curve::EaseOutStrong);
+        if popup_t <= 0.01 {
+            if !should_show && !self.download_popup.tracked_ids.is_empty() {
+                self.download_popup.settle_closed();
+            }
             return;
         }
 
-        let available = (ui.available_height() - 28.0).max(120.0);
-        let downloads = self.snapshot.downloads.clone();
+        let tracked_items: Vec<DownloadItem> = self
+            .download_popup
+            .tracked_ids
+            .iter()
+            .filter_map(|id| {
+                self.snapshot
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == *id)
+                    .cloned()
+            })
+            .collect();
+        if tracked_items.is_empty() && self.download_popup.awaiting_since.is_none() {
+            self.download_popup.settle_closed();
+            return;
+        }
+
+        let total = tracked_items.len();
+        let active_downloading = tracked_items
+            .iter()
+            .filter(|d| d.status.is_active())
+            .count();
+        let queued = tracked_items
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Queued)
+            .count();
+        let waiting = tracked_items
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Waiting)
+            .count();
+        let paused = tracked_items
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Paused)
+            .count();
+        let failed = tracked_items
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Failed)
+            .count();
+        let completed = tracked_items
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Completed)
+            .count();
+        let all_complete = total > 0 && completed == total;
+
+        let downloaded_bytes: u64 = tracked_items
+            .iter()
+            .map(|d| {
+                if d.status == DownloadStatus::Completed {
+                    d.size.max(d.downloaded)
+                } else {
+                    d.downloaded.min(d.size.max(d.downloaded))
+                }
+            })
+            .sum();
+        let total_bytes: u64 = tracked_items
+            .iter()
+            .map(|d| {
+                if d.status == DownloadStatus::Completed {
+                    d.size.max(d.downloaded)
+                } else {
+                    d.size
+                }
+            })
+            .sum();
+        let speed: f64 = tracked_items
+            .iter()
+            .filter(|d| d.status.is_active())
+            .map(|d| d.speed_bps)
+            .sum();
+        let progress = if all_complete {
+            1.0
+        } else if total_bytes > 0 {
+            (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let percent_label = format_percent_label(downloaded_bytes, total_bytes, all_complete);
+
+        let any_active = active_downloading + queued > 0;
+        let dot_color = if any_active {
+            p.accent
+        } else if waiting > 0 || paused > 0 {
+            p.warning
+        } else if failed > 0 {
+            p.danger
+        } else if all_complete {
+            p.success
+        } else {
+            p.accent
+        };
+        let headline = if active_downloading > 0 {
+            if queued > 0 {
+                format!(
+                    "Downloading {} (+{} queued)",
+                    files_word(active_downloading),
+                    queued
+                )
+            } else {
+                format!("Downloading {}", files_word(active_downloading))
+            }
+        } else if queued > 0 {
+            format!("{} queued for download", files_word(queued))
+        } else if waiting > 0 && !self.snapshot.network_online {
+            "Offline · waiting to auto-resume".to_string()
+        } else if waiting > 0 {
+            format!("Reconnecting {}…", files_word(waiting))
+        } else if paused > 0 {
+            format!("Paused · {}", files_word(paused))
+        } else if failed > 0 {
+            format!("{} failed · retry", files_word(failed))
+        } else if all_complete {
+            format!("{} downloaded", files_word(completed))
+        } else {
+            "Preparing download…".to_string()
+        };
+
+        let popup_w = 408.0_f32.min((center_rect.width() - 32.0).max(268.0));
+        let y_shift = (1.0 - popup_t) * 18.0;
+        let bottom_clearance = if self.workspace_tab == WorkspaceTab::Upload {
+            56.0
+        } else {
+            18.0
+        };
+        let anchor_pos = pos2(
+            center_rect.right() - 18.0,
+            center_rect.bottom() - bottom_clearance + y_shift,
+        );
+
+        let mut toggle_expand = false;
+        let mut open_folder = false;
+        let mut close_popup = false;
         let mut dl_action = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("downloads-list")
-            .auto_shrink([false, false])
-            .max_height(available)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for (index, item) in downloads.iter().enumerate() {
-                    if let Some(act) = download_row(ui, p, index, item) {
-                        dl_action = Some((item.id, item.dest_path.clone(), act));
-                    }
-                }
+        egui::Area::new(Id::unique("download-progress-popup"))
+            .order(Order::Foreground)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(anchor_pos)
+            .interactable(should_show)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(popup_t);
+                let frame_resp = theme::modal_frame(p)
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(popup_w);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 4.0, dot_color);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(headline)
+                                        .font(theme::semibold(13.0))
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if widgets::icon_button_sized(
+                                    ui,
+                                    p,
+                                    Icon::X,
+                                    "Hide progress popup",
+                                    24.0,
+                                    p.muted,
+                                )
+                                .clicked()
+                                {
+                                    close_popup = true;
+                                }
+                                if widgets::icon_button_sized(
+                                    ui,
+                                    p,
+                                    Icon::Folder,
+                                    "Open downloads folder",
+                                    24.0,
+                                    p.muted,
+                                )
+                                .clicked()
+                                {
+                                    open_folder = true;
+                                }
+                                let expand_icon = if self.download_popup.expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronUp
+                                };
+                                let expand_tip = if self.download_popup.expanded {
+                                    "Collapse list"
+                                } else {
+                                    "Show files"
+                                };
+                                if widgets::icon_button_sized(
+                                    ui,
+                                    p,
+                                    expand_icon,
+                                    expand_tip,
+                                    24.0,
+                                    p.muted,
+                                )
+                                .clicked()
+                                {
+                                    toggle_expand = true;
+                                }
+                                ui.label(
+                                    RichText::new(percent_label)
+                                        .font(theme::tabular(14.5))
+                                        .color(if all_complete { p.success } else { p.text }),
+                                );
+                            });
+                        });
+
+                        ui.add_space(7.0);
+                        widgets::progress_smooth(
+                            ui,
+                            p,
+                            Id::unique("download-popup-overview-prog"),
+                            progress,
+                            if all_complete { p.success } else { p.accent },
+                            5.5,
+                            any_active,
+                        );
+                        ui.add_space(6.0);
+
+                        let mut meta = format!(
+                            "{} of {} saved · {} / {}",
+                            completed,
+                            files_word(total),
+                            format_bytes(downloaded_bytes),
+                            format_bytes(total_bytes),
+                        );
+                        if speed > 1.0 {
+                            meta.push_str(&format!(" · {}", format_speed(speed)));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(meta)
+                                    .font(theme::tabular(10.8))
+                                    .color(p.muted),
+                            )
+                            .truncate(),
+                        );
+
+                        let list_t = motion::transition_bool(
+                            ui.ctx(),
+                            Id::unique("download-popup-expand"),
+                            self.download_popup.expanded,
+                            0.18,
+                            Curve::EaseOutStrong,
+                        );
+                        if list_t > 0.02 && !tracked_items.is_empty() {
+                            ui.add_space(8.0 * list_t);
+                            widgets::divider(ui, p);
+                            ui.add_space(6.0 * list_t);
+                            let max_h = 232.0 * list_t;
+                            if tracked_items.len() <= 3 && list_t >= 0.99 {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    for (index, item) in tracked_items.iter().enumerate() {
+                                        if let Some(act) = download_row(ui, p, index, item) {
+                                            dl_action =
+                                                Some((item.id, item.dest_path.clone(), act));
+                                        }
+                                    }
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("download-popup-list")
+                                    .auto_shrink([false, true])
+                                    .min_scrolled_height(max_h)
+                                    .max_height(max_h)
+                                    .show(ui, |ui| {
+                                        ui.multiply_opacity(list_t);
+                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                        for (index, item) in tracked_items.iter().enumerate() {
+                                            if let Some(act) = download_row(ui, p, index, item) {
+                                                dl_action =
+                                                    Some((item.id, item.dest_path.clone(), act));
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    });
+                theme::paint_top_specular(
+                    ui.painter(),
+                    frame_resp.response.rect,
+                    16.0,
+                    p.highlight,
+                );
             });
 
+        if toggle_expand {
+            self.download_popup.expanded = !self.download_popup.expanded;
+        }
+        if open_folder {
+            self.open_download_folder();
+        }
+        if close_popup {
+            self.download_popup.settle_closed();
+        }
         if let Some((download_id, path, act)) = dl_action {
             match act {
                 DownloadRowAction::Pause => self.send(EngineCommand::PauseDownload { download_id }),
                 DownloadRowAction::Resume => {
-                    self.send(EngineCommand::ResumeDownload { download_id })
+                    self.note_download_requested(Some(download_id));
+                    self.send(EngineCommand::ResumeDownload { download_id });
                 }
                 DownloadRowAction::Remove => {
-                    self.send(EngineCommand::RemoveDownload { download_id })
+                    self.download_popup
+                        .tracked_ids
+                        .retain(|id| *id != download_id);
+                    self.send(EngineCommand::RemoveDownload { download_id });
                 }
                 DownloadRowAction::Reveal => {
                     if let Some(parent) = path.parent() {
@@ -4609,7 +5332,7 @@ impl UploaderApp {
             p.warning
         };
         let pill_fill = if p.dark {
-            Color32::from_rgba_unmultiplied(0x12, 0x18, 0x25, 138)
+            Color32::from_rgba_unmultiplied(0x18, 0x18, 0x18, 238)
         } else {
             Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
         };
@@ -4691,7 +5414,7 @@ impl UploaderApp {
                     self.workspace_glass.inspector_panel = Some(card_rect);
                 }
                 let glass_fill = if p.dark {
-                    Color32::from_rgba_unmultiplied(0x10, 0x15, 0x21, 112)
+                    Color32::from_rgba_unmultiplied(0x18, 0x18, 0x18, 240)
                 } else {
                     Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
                 };
@@ -4762,12 +5485,13 @@ impl UploaderApp {
                                         ui.add_space(7.0);
                                         ui.horizontal(|ui| {
                                             if chat.created_by_me {
-                                                let (fg, bg) = if p.dark {
-                                                    (p.success, p.success.gamma_multiply(0.14))
-                                                } else {
-                                                    (p.accent, p.accent_soft)
-                                                };
-                                                widgets::badge(ui, p, "CREATED", fg, bg);
+                                                widgets::badge(
+                                                    ui,
+                                                    p,
+                                                    "CREATED",
+                                                    p.accent,
+                                                    p.accent_soft,
+                                                );
                                             }
                                             if chat.forum {
                                                 widgets::badge(
@@ -5843,20 +6567,8 @@ fn folder_rail_item(
     let draw_rect = motion::scale_rect(rect, 1.0 - 0.03 * press_t);
     let painter = ui.painter();
 
-    let hover_bg = motion::lerp_color(
-        Color32::TRANSPARENT,
-        if p.dark {
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 20)
-        } else {
-            p.card_hover
-        },
-        hover_t,
-    );
-    let active_bg = if p.dark {
-        motion::with_alpha(p.accent_soft, 0.55)
-    } else {
-        p.accent_soft
-    };
+    let hover_bg = motion::lerp_color(Color32::TRANSPARENT, p.card_hover, hover_t);
+    let active_bg = p.accent_soft;
     let bg = motion::lerp_color(hover_bg, active_bg, sel_t);
     if bg.a() > 0 {
         painter.rect_filled(draw_rect, CornerRadius::same(14), bg);
@@ -5866,7 +6578,7 @@ fn folder_rail_item(
             painter.rect_stroke(
                 draw_rect,
                 CornerRadius::same(14),
-                Stroke::new(1.0, motion::with_alpha(p.accent, 0.5 * sel_t)),
+                Stroke::new(1.0, motion::with_alpha(p.accent, 0.35 * sel_t)),
                 StrokeKind::Inside,
             );
         }
@@ -5880,11 +6592,11 @@ fn folder_rail_item(
 
     let fg = motion::lerp_color(
         motion::lerp_color(p.muted, p.text, hover_t * 0.7),
-        if p.dark { Color32::WHITE } else { p.accent },
+        p.accent,
         sel_t,
     );
     let icon_center = pos2(draw_rect.center().x, draw_rect.top() + 20.0);
-    icons::paint_centered(painter, icon_center, 21.0, icon, fg, 1.75);
+    icons::paint_centered_weighted(painter, icon_center, 22.0, icon, fg, active || sel_t > 0.5);
 
     if unread_count > 0 {
         widgets::paint_unread_badge_cutout(
@@ -5992,11 +6704,7 @@ fn chat_row(
     let draw_rect = rect;
     let painter = ui.painter();
 
-    let hover_bg = motion::lerp_color(
-        Color32::TRANSPARENT,
-        p.card_hover,
-        hover_t * if p.dark { 0.72 } else { 1.0 },
-    );
+    let hover_bg = motion::lerp_color(Color32::TRANSPARENT, p.card_hover, hover_t);
     let bg = motion::lerp_color(hover_bg, p.accent_soft, sel_t);
     if bg.a() > 0 {
         painter.rect_filled(draw_rect, CornerRadius::same(14), bg);
@@ -6056,7 +6764,7 @@ fn chat_row(
     if has_owner {
         let badge_text = "OWNER";
         let (badge_fg, badge_bg) = if p.dark {
-            (p.success, p.success.gamma_multiply(0.16))
+            (p.accent, p.accent_soft)
         } else {
             (p.muted, Color32::from_rgb(0xF1, 0xF1, 0xF3))
         };
@@ -6159,11 +6867,7 @@ fn contact_row_liquid(
     let draw_rect = rect;
     let painter = ui.painter();
 
-    let hover_bg = motion::lerp_color(
-        Color32::TRANSPARENT,
-        p.card_hover,
-        hover_t * if p.dark { 0.72 } else { 1.0 },
-    );
+    let hover_bg = motion::lerp_color(Color32::TRANSPARENT, p.card_hover, hover_t);
     let bg = motion::lerp_color(hover_bg, p.accent_soft, sel_t);
     if bg.a() > 0 {
         painter.rect_filled(draw_rect, CornerRadius::same(14), bg);
@@ -6240,6 +6944,76 @@ fn settings_icon_chip(ui: &mut egui::Ui, icon: Icon, tint: Color32) {
     );
 }
 
+fn settings_icon_chip_round(ui: &mut egui::Ui, icon: Icon, tint: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 14.0, tint);
+    icons::paint_centered(
+        ui.painter(),
+        rect.center(),
+        14.5,
+        icon,
+        Color32::WHITE,
+        1.65,
+    );
+}
+
+fn settings_action_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icon: Icon,
+    tint: Color32,
+    title: &str,
+    subtitle: &str,
+) -> bool {
+    let avail = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(avail, 40.0), Sense::click());
+    let hover_t = motion::transition_bool(
+        ui.ctx(),
+        resp.id.with("hover"),
+        resp.hovered(),
+        0.12,
+        Curve::EaseOutStrong,
+    );
+    if hover_t > 0.02 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(10),
+            motion::with_alpha(p.card_hover, hover_t),
+        );
+    }
+    let icon_center = pos2(rect.left() + 18.0, rect.center().y);
+    ui.painter().circle_filled(icon_center, 14.0, tint);
+    icons::paint_centered(ui.painter(), icon_center, 14.5, icon, Color32::WHITE, 1.65);
+
+    let text_left = rect.left() + 40.0;
+    let title_galley = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), theme::semibold(13.0), p.text);
+    let sub_galley = ui.painter().layout_no_wrap(
+        subtitle.to_owned(),
+        egui::FontId::new(11.0, egui::FontFamily::Proportional),
+        p.muted,
+    );
+    let total_h = title_galley.size().y + 1.0 + sub_galley.size().y;
+    let top_y = rect.center().y - total_h * 0.5;
+    ui.painter()
+        .galley(pos2(text_left, top_y), title_galley.clone(), p.text);
+    ui.painter().galley(
+        pos2(text_left, top_y + title_galley.size().y + 1.0),
+        sub_galley,
+        p.muted,
+    );
+    icons::paint_centered(
+        ui.painter(),
+        pos2(rect.right() - 14.0, rect.center().y),
+        13.0,
+        Icon::ChevronRight,
+        motion::lerp_color(p.faint, p.text, hover_t),
+        1.6,
+    );
+    resp.clicked()
+}
+
 fn profile_action_tile(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -6262,7 +7036,7 @@ fn profile_action_tile(
         0.12,
         Curve::EaseOutStrong,
     );
-    let rest_fill = if p.dark { p.card } else { Color32::WHITE };
+    let rest_fill = if p.dark { p.input } else { Color32::WHITE };
     let fill = motion::lerp_color(rest_fill, p.card_hover, hover_t);
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(12), fill);
@@ -6380,13 +7154,9 @@ fn remote_file_row(
     });
 
     let fill = if is_active {
-        motion::lerp_color(p.card, p.accent_soft, if p.dark { 0.22 } else { 0.72 })
+        motion::lerp_color(p.card, p.accent_soft, 0.72)
     } else {
-        motion::lerp_color(
-            p.card,
-            p.card_hover,
-            hover_t * if p.dark { 0.85 } else { 1.0 },
-        )
+        motion::lerp_color(p.card, p.card_hover, hover_t)
     };
     let border = if is_active {
         motion::with_alpha(p.accent, if p.dark { 0.45 } else { 0.30 })
@@ -6657,13 +7427,9 @@ fn download_row(
     );
 
     let fill = if item.status.is_active() {
-        motion::lerp_color(p.card, p.accent_soft, if p.dark { 0.25 } else { 0.72 })
+        motion::lerp_color(p.card, p.accent_soft, 0.72)
     } else {
-        motion::lerp_color(
-            p.card,
-            p.card_hover,
-            hover_t * if p.dark { 0.85 } else { 1.0 },
-        )
+        motion::lerp_color(p.card, p.card_hover, hover_t)
     };
     let border = if item.status.is_active() {
         motion::with_alpha(p.accent, if p.dark { 0.45 } else { 0.30 })
@@ -6908,15 +7674,11 @@ fn queue_row(
     );
 
     let base_fill = if item.status.is_active() {
-        motion::lerp_color(p.card, p.accent_soft, if p.dark { 0.25 } else { 0.72 })
+        motion::lerp_color(p.card, p.accent_soft, 0.72)
     } else {
         p.card
     };
-    let fill = motion::lerp_color(
-        base_fill,
-        p.card_hover,
-        hover_t * if p.dark { 0.85 } else { 1.0 },
-    );
+    let fill = motion::lerp_color(base_fill, p.card_hover, hover_t);
     let base_stroke = if item.status.is_active() {
         motion::with_alpha(p.accent, if p.dark { 0.45 } else { 0.30 })
     } else if item.status == ItemStatus::Failed {
@@ -7368,6 +8130,14 @@ fn status_color(status: ItemStatus, p: &Palette) -> Color32 {
     }
 }
 
+fn sidebar_max_width(available_w: f32, win_w: f32) -> f32 {
+    if win_w < 500.0 {
+        480.0
+    } else {
+        (available_w - MIN_CENTER_WIDTH).clamp(320.0, 560.0)
+    }
+}
+
 fn resolve_responsive_toggle(
     opening_inspector: bool,
     inspector_currently_visible: bool,
@@ -7548,5 +8318,87 @@ mod tests {
             transfer_bytes_summary(512 * 1024, 1024 * 1024, true),
             "1.00 MB / 1.00 MB"
         );
+    }
+
+    #[test]
+    fn sidebar_max_width_allows_expansion_even_at_medium_window_widths() {
+        let max_w = sidebar_max_width(1100.0 - FOLDER_RAIL_WIDTH, 1100.0);
+        assert!(
+            max_w >= 500.0,
+            "sidebar should be freely resizable wider, got max={max_w}"
+        );
+    }
+
+    #[test]
+    fn download_popup_tracks_active_batches_and_auto_dismisses_on_completion() {
+        let now = Instant::now();
+        let make_item = |id: u64, status: DownloadStatus| DownloadItem {
+            id,
+            chat_id: 1,
+            message_id: id as i32,
+            file_name: format!("file_{id}.mp4"),
+            dest_path: PathBuf::from(format!("file_{id}.mp4")),
+            part_path: None,
+            size: 1024,
+            kind: uploader_engine::MediaKind::Video,
+            status,
+            downloaded: if status == DownloadStatus::Completed {
+                1024
+            } else {
+                256
+            },
+            speed_bps: 0.0,
+            error: None,
+        };
+
+        // Historical completed downloads never pop up on startup.
+        let mut popup = DownloadPopupState::default();
+        let historical = vec![make_item(1, DownloadStatus::Completed)];
+        popup.sync(&historical, now);
+        assert!(!popup.is_open(now));
+
+        // Clicking Download / adding a new Downloading item opens the popup.
+        popup.note_requested(None, &historical, now);
+        let batch = vec![
+            make_item(1, DownloadStatus::Completed),
+            make_item(2, DownloadStatus::Downloading),
+            make_item(3, DownloadStatus::Queued),
+        ];
+        popup.sync(&batch, now + Duration::from_millis(50));
+        assert!(popup.is_open(now + Duration::from_millis(50)));
+        assert_eq!(popup.tracked_ids, vec![2, 3]);
+
+        // Completing 1 of 2 items keeps the popup visible while the other finishes.
+        let partial = vec![
+            make_item(1, DownloadStatus::Completed),
+            make_item(2, DownloadStatus::Completed),
+            make_item(3, DownloadStatus::Downloading),
+        ];
+        popup.sync(&partial, now + Duration::from_millis(300));
+        assert!(popup.is_open(now + Duration::from_millis(300)));
+        assert!(popup.dismiss_at.is_none());
+
+        // Once all tracked items finish, dismiss timer arms and auto-hides after linger.
+        let done = vec![
+            make_item(1, DownloadStatus::Completed),
+            make_item(2, DownloadStatus::Completed),
+            make_item(3, DownloadStatus::Completed),
+        ];
+        popup.sync(&done, now + Duration::from_millis(500));
+        assert!(popup.is_open(now + Duration::from_millis(600)));
+        assert!(!popup.is_open(now + Duration::from_millis(1600)));
+
+        // Triggering a fresh download reopens cleanly.
+        popup.settle_closed();
+        popup.note_requested(None, &done, now + Duration::from_secs(2));
+        let next_batch = vec![
+            make_item(1, DownloadStatus::Completed),
+            make_item(2, DownloadStatus::Completed),
+            make_item(3, DownloadStatus::Completed),
+            make_item(4, DownloadStatus::Downloading),
+        ];
+        popup.sync(&next_batch, now + Duration::from_secs(2));
+        assert!(popup.is_open(now + Duration::from_secs(2)));
+        assert_eq!(popup.tracked_ids, vec![4]);
     }
 }
