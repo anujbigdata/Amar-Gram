@@ -1,30 +1,35 @@
 //! Upload queue scheduling and the per-file Telegram upload task.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, SeekFrom};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use grammers_client::media::{Attribute, Uploaded};
 use grammers_client::message::InputMessage;
+use grammers_client::tl;
 use grammers_client::{Client, InvocationError};
 use grammers_session::types::PeerRef;
 use parking_lot::{Mutex, RwLock};
-use tokio::io::{AsyncRead, AsyncSeekExt, BufReader, ReadBuf};
-use tokio::sync::Notify;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uploader_media::{MediaKind, VideoMetadata};
 
 use crate::Notifier;
+use crate::persist::{PersistHandles, save_queue};
 use crate::types::{
-    AudioFormat, EngineSnapshot, ImageFormat, ItemStatus, ParseMode, UploadMode, VideoFormat,
-    now_unix,
+    AudioFormat, EngineSnapshot, ImageFormat, ItemStatus, ParseMode, UploadMode, UploadResumeState,
+    VideoFormat, now_unix,
 };
+
+const UPLOAD_PART_SIZE: usize = 512 * 1024;
+const BIG_FILE_THRESHOLD: u64 = 10 * 1024 * 1024;
+const UPLOAD_WORKERS: usize = 4;
 
 /// The destination captured when a file starts uploading.
 #[derive(Debug, Clone)]
@@ -48,6 +53,7 @@ struct UploadJob {
     silent: bool,
     caption: String,
     parse_mode: ParseMode,
+    resume: Option<UploadResumeState>,
 }
 
 struct Dispatch {
@@ -68,6 +74,7 @@ pub struct QueueController {
     pub cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     pub progress: Arc<Mutex<HashMap<u64, Arc<AtomicU64>>>>,
     pub wake: Arc<Notify>,
+    pub(crate) persist: PersistHandles,
 }
 
 impl QueueController {
@@ -135,6 +142,7 @@ impl QueueController {
                         counter: Arc::clone(&dispatch.counter),
                         client: dispatch.client,
                         target: dispatch.target,
+                        persist: self.persist.clone(),
                     };
                     tasks.spawn(run_upload(context, dispatch.job));
                 }
@@ -169,7 +177,7 @@ impl QueueController {
         let client = self.client.lock().clone()?;
         let target = self.target.lock().clone()?;
 
-        let job = {
+        let (job, initial_uploaded) = {
             let mut state = self.state.write();
             let now = now_unix();
             let index = state.queue.iter().position(|item| {
@@ -178,37 +186,50 @@ impl QueueController {
             let settings = state.settings.clone();
             let item = &mut state.queue[index];
 
+            let valid_resume = item
+                .resume
+                .take()
+                .filter(|r| r.is_valid_for(item.size, UPLOAD_PART_SIZE as u32, now));
+            let initial_uploaded = valid_resume
+                .as_ref()
+                .map_or(0, |r| r.uploaded_bytes(item.size));
+
             item.status = ItemStatus::Uploading;
-            item.uploaded = 0;
+            item.uploaded = initial_uploaded;
+            item.resume = valid_resume.clone();
             item.speed_bps = 0.0;
             item.error = None;
             item.retry_at = None;
             item.message_id = None;
 
-            UploadJob {
-                id: item.id,
-                path: item.path.clone(),
-                canonical_path: item.canonical_path.clone(),
-                file_name: item.file_name.clone(),
-                size: item.size,
-                mime: item.mime.clone(),
-                kind: item.kind,
-                mode: item.mode,
-                image_format: settings.image_format,
-                video_format: settings.video_format,
-                audio_format: settings.audio_format,
-                silent: settings.silent,
-                caption: if item.caption.is_empty() {
-                    settings.caption.clone()
-                } else {
-                    item.caption.clone()
+            (
+                UploadJob {
+                    id: item.id,
+                    path: item.path.clone(),
+                    canonical_path: item.canonical_path.clone(),
+                    file_name: item.file_name.clone(),
+                    size: item.size,
+                    mime: item.mime.clone(),
+                    kind: item.kind,
+                    mode: item.mode,
+                    image_format: settings.image_format,
+                    video_format: settings.video_format,
+                    audio_format: settings.audio_format,
+                    silent: settings.silent,
+                    caption: if item.caption.is_empty() {
+                        settings.caption.clone()
+                    } else {
+                        item.caption.clone()
+                    },
+                    parse_mode: settings.parse_mode,
+                    resume: valid_resume,
                 },
-                parse_mode: settings.parse_mode,
-            }
+                initial_uploaded,
+            )
         };
 
         let token = CancellationToken::new();
-        let counter = Arc::new(AtomicU64::new(0));
+        let counter = Arc::new(AtomicU64::new(initial_uploaded));
         self.cancel_tokens.lock().insert(job.id, token.clone());
         self.progress.lock().insert(job.id, Arc::clone(&counter));
 
@@ -231,6 +252,7 @@ struct WorkerContext {
     counter: Arc<AtomicU64>,
     client: Client,
     target: Target,
+    persist: PersistHandles,
 }
 
 async fn run_upload(context: WorkerContext, job: UploadJob) {
@@ -249,6 +271,7 @@ async fn run_upload(context: WorkerContext, job: UploadJob) {
         context.cancel_tokens.lock().remove(&id);
     }
     drop(progress);
+    save_queue(&context.persist, &context.state);
     context.notifier.notify();
 }
 
@@ -264,14 +287,14 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
     else {
         return;
     };
-    let Ok(upload_size) = usize::try_from(job.size) else {
+    if usize::try_from(job.size).is_err() {
         mark_failed(
             &context.state,
             job.id,
             "File is too large for this build".into(),
         );
         return;
-    };
+    }
 
     // Inspect video metadata from the already-verified file handle before streaming,
     // then rewind the shared OS handle offset back to 0. This avoids reopening
@@ -296,7 +319,7 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
             }
             Err(_) => None,
         };
-        if let Err(error) = file.seek(io::SeekFrom::Start(0)).await {
+        if let Err(error) = file.seek(SeekFrom::Start(0)).await {
             mark_failed(&context.state, job.id, format!("Cannot read file: {error}"));
             return;
         }
@@ -305,133 +328,492 @@ async fn upload_one(context: &WorkerContext, job: &UploadJob) {
         None
     };
 
-    let mut reader = ProgressReader {
-        inner: BufReader::with_capacity(256 * 1024, &mut file),
-        counter: Arc::clone(&context.counter),
-        cancel: context.token.clone(),
-        expected_size: job.size,
-        read_total: 0,
-    };
+    let file_lock = Arc::new(AsyncMutex::new(file));
+    let mut allow_stale_retry = true;
+    let mut override_resume = job.resume.clone();
 
-    let upload_result = tokio::select! {
-        biased;
-        _ = context.token.cancelled() => {
-            return;
-        }
-        res = context
-            .client
-            .upload_stream(&mut reader, upload_size, job.file_name.clone()) => res,
-    };
+    loop {
+        let now = now_unix();
+        let (resume, had_prior_progress) = match override_resume
+            .take()
+            .filter(|r| r.is_valid_for(job.size, UPLOAD_PART_SIZE as u32, now))
+        {
+            Some(existing) => {
+                let prior = existing.uploaded_bytes(job.size) > 0;
+                (existing, prior)
+            }
+            None => {
+                let is_big = job.size > BIG_FILE_THRESHOLD;
+                let md5_hex = if is_big {
+                    None
+                } else {
+                    match compute_file_md5(&file_lock, job.size).await {
+                        Ok(hex) => Some(hex),
+                        Err(error) => {
+                            mark_failed(
+                                &context.state,
+                                job.id,
+                                format!("Cannot read file: {error}"),
+                            );
+                            return;
+                        }
+                    }
+                };
+                let total_parts = job.size.div_ceil(UPLOAD_PART_SIZE as u64) as i32;
+                let fresh = UploadResumeState::new(
+                    next_upload_file_id(),
+                    UPLOAD_PART_SIZE as u32,
+                    total_parts,
+                    is_big,
+                    md5_hex,
+                    now,
+                );
+                set_item_if_active(&context.state, job.id, |item| {
+                    item.resume = Some(fresh.clone());
+                    item.uploaded = 0;
+                });
+                save_queue(&context.persist, &context.state);
+                (fresh, false)
+            }
+        };
 
-    let uploaded = match upload_result {
-        Ok(uploaded) => uploaded,
-        Err(error) => {
-            if context.token.is_cancelled()
-                || matches!(
-                    status(&context.state, job.id),
-                    Some(ItemStatus::Paused | ItemStatus::Waiting) | None
-                )
-            {
+        let uploaded = match upload_resumable(context, job, &file_lock, resume).await {
+            Ok((uploaded, final_resume)) => {
+                set_item_if_active(&context.state, job.id, |item| {
+                    item.resume = Some(final_resume);
+                    item.uploaded = job.size;
+                });
+                uploaded
+            }
+            Err(UploadChunkError::Cancelled) => return,
+            Err(UploadChunkError::FloodWait(seconds)) => {
+                mark_rate_limited(&context.state, job.id, seconds);
+                save_queue(&context.persist, &context.state);
+                context.notifier.notify();
                 return;
             }
-            if let Some(seconds) = io_flood_wait(&error) {
-                mark_rate_limited(&context.state, job.id, seconds);
-            } else if is_network_io(&error) {
+            Err(UploadChunkError::Network) => {
                 mark_network_wait(
                     &context.state,
                     &context.notifier,
                     &context.cancel_tokens,
+                    &context.persist,
                     job.id,
                 );
-            } else {
-                mark_failed(&context.state, job.id, format!("Upload failed: {error}"));
+                return;
             }
-            context.notifier.notify();
+            Err(UploadChunkError::Fatal(msg)) => {
+                mark_failed(&context.state, job.id, msg);
+                save_queue(&context.persist, &context.state);
+                context.notifier.notify();
+                return;
+            }
+        };
+
+        if context.token.is_cancelled() {
             return;
         }
-    };
 
-    if context.token.is_cancelled() {
-        return;
-    }
+        // A manual pause can land between the upload finishing and this status
+        // change. Do not revive a paused item or leave it stuck in Sending.
+        if !set_item_if_active(&context.state, job.id, |item| {
+            item.status = ItemStatus::Sending;
+            item.uploaded = job.size;
+            item.speed_bps = 0.0;
+        }) {
+            return;
+        }
+        context.notifier.notify();
 
-    // A manual pause can land between the upload finishing and this status
-    // change. Do not revive a paused item or leave it stuck in Sending.
-    if !set_item_if_active(&context.state, job.id, |item| {
-        item.status = ItemStatus::Sending;
-        item.uploaded = job.size;
-        item.speed_bps = 0.0;
-    }) {
-        return;
+        let message = compose_message(job, uploaded, video_meta, context.target.topic);
+        if context.token.is_cancelled() || !context.state.read().auth.is_authenticated() {
+            return;
+        }
+
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            context.client.send_message(context.target.peer, message),
+        )
+        .await
+        {
+            Ok(Ok(message)) => {
+                let message_id = message.id();
+                set_item(&context.state, job.id, |item| {
+                    item.status = ItemStatus::Completed;
+                    item.uploaded = item.size;
+                    item.speed_bps = 0.0;
+                    item.message_id = Some(message_id);
+                    item.error = None;
+                    item.retry_at = None;
+                    item.resume = None;
+                });
+                save_queue(&context.persist, &context.state);
+                break;
+            }
+            Ok(Err(error)) => {
+                if context.token.is_cancelled()
+                    || matches!(
+                        status(&context.state, job.id),
+                        Some(ItemStatus::Paused | ItemStatus::Waiting) | None
+                    )
+                {
+                    return;
+                }
+                if allow_stale_retry && had_prior_progress && is_missing_parts_rpc(&error) {
+                    allow_stale_retry = false;
+                    set_item_if_active(&context.state, job.id, |item| {
+                        item.resume = None;
+                        item.uploaded = 0;
+                    });
+                    context.counter.store(0, Ordering::Relaxed);
+                    save_queue(&context.persist, &context.state);
+                    continue;
+                }
+                if let Some(seconds) = flood_wait(&error) {
+                    mark_rate_limited(&context.state, job.id, seconds);
+                } else if is_network_error(&error) {
+                    mark_network_wait(
+                        &context.state,
+                        &context.notifier,
+                        &context.cancel_tokens,
+                        &context.persist,
+                        job.id,
+                    );
+                    return;
+                } else {
+                    mark_failed(
+                        &context.state,
+                        job.id,
+                        format!("Telegram rejected the message: {error}"),
+                    );
+                }
+                save_queue(&context.persist, &context.state);
+                break;
+            }
+            Err(_) => {
+                if context.token.is_cancelled()
+                    || matches!(
+                        status(&context.state, job.id),
+                        Some(ItemStatus::Paused | ItemStatus::Waiting) | None
+                    )
+                {
+                    return;
+                }
+                mark_network_wait(
+                    &context.state,
+                    &context.notifier,
+                    &context.cancel_tokens,
+                    &context.persist,
+                    job.id,
+                );
+                return;
+            }
+        }
     }
     context.notifier.notify();
+}
 
-    let message = compose_message(job, uploaded, video_meta, context.target.topic);
-    if context.token.is_cancelled() || !context.state.read().auth.is_authenticated() {
-        return;
-    }
+enum UploadChunkError {
+    Cancelled,
+    FloodWait(u64),
+    Network,
+    Fatal(String),
+}
 
-    match tokio::time::timeout(
-        Duration::from_secs(60),
-        context.client.send_message(context.target.peer, message),
+fn is_missing_parts_rpc(error: &InvocationError) -> bool {
+    matches!(
+        error,
+        InvocationError::Rpc(rpc)
+            if rpc.name.contains("FILE_PART") || rpc.name == "FILE_PARTS_INVALID"
     )
-    .await
-    {
-        Ok(Ok(message)) => {
-            let message_id = message.id();
-            set_item(&context.state, job.id, |item| {
-                item.status = ItemStatus::Completed;
-                item.uploaded = item.size;
-                item.speed_bps = 0.0;
-                item.message_id = Some(message_id);
-                item.error = None;
-                item.retry_at = None;
-            });
-        }
-        Ok(Err(error)) => {
-            if context.token.is_cancelled()
-                || matches!(
-                    status(&context.state, job.id),
-                    Some(ItemStatus::Paused | ItemStatus::Waiting) | None
-                )
-            {
-                return;
-            }
-            if let Some(seconds) = flood_wait(&error) {
-                mark_rate_limited(&context.state, job.id, seconds);
-            } else if is_network_error(&error) {
-                mark_network_wait(
-                    &context.state,
-                    &context.notifier,
-                    &context.cancel_tokens,
-                    job.id,
-                );
-            } else {
-                mark_failed(
-                    &context.state,
-                    job.id,
-                    format!("Telegram rejected the message: {error}"),
-                );
+}
+
+fn next_upload_file_id() -> i64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    loop {
+        let cur = NEXT.load(Ordering::Relaxed);
+        let next = if cur == 0 {
+            seed ^ 0x517C_C1B7_2722_0A95
+        } else {
+            cur.wrapping_add(1)
+        };
+        if NEXT
+            .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let id = (next & (i64::MAX as u64)) as i64;
+            if id != 0 {
+                return id;
             }
         }
-        Err(_) => {
-            if context.token.is_cancelled()
-                || matches!(
-                    status(&context.state, job.id),
-                    Some(ItemStatus::Paused | ItemStatus::Waiting) | None
-                )
-            {
-                return;
-            }
-            mark_network_wait(
-                &context.state,
-                &context.notifier,
-                &context.cancel_tokens,
-                job.id,
-            );
+    }
+}
+
+async fn compute_file_md5(
+    file_lock: &AsyncMutex<tokio::fs::File>,
+    expected_size: u64,
+) -> io::Result<String> {
+    let mut file = file_lock.lock().await;
+    let meta = file.metadata().await?;
+    if meta.len() != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file changed since it was queued",
+        ));
+    }
+    file.seek(SeekFrom::Start(0)).await?;
+    let mut ctx = md5::Context::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file grew after it was queued",
+            ));
+        }
+        ctx.consume(&buf[..n]);
+    }
+    if read_total != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "file ended before its queued size",
+        ));
+    }
+    file.seek(SeekFrom::Start(0)).await?;
+    Ok(format!("{:x}", ctx.finalize()))
+}
+
+async fn read_part_at_offset(
+    file_lock: &AsyncMutex<tokio::fs::File>,
+    expected_file_size: u64,
+    offset: u64,
+    part_len: usize,
+) -> io::Result<Vec<u8>> {
+    let mut file = file_lock.lock().await;
+    let actual_size = file.metadata().await?.len();
+    if actual_size < expected_file_size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "file ended before its queued size",
+        ));
+    }
+    if actual_size > expected_file_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file grew after it was queued",
+        ));
+    }
+    file.seek(SeekFrom::Start(offset)).await?;
+    let mut buf = vec![0u8; part_len];
+    let mut read = 0usize;
+    while read < part_len {
+        let n = file.read(&mut buf[read..]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file ended before its queued size",
+            ));
+        }
+        read += n;
+    }
+    Ok(buf)
+}
+
+async fn upload_resumable(
+    context: &WorkerContext,
+    job: &UploadJob,
+    file_lock: &Arc<AsyncMutex<tokio::fs::File>>,
+    initial_resume: UploadResumeState,
+) -> Result<(Uploaded, UploadResumeState), UploadChunkError> {
+    let initial_bytes = initial_resume.uploaded_bytes(job.size);
+    context.counter.store(initial_bytes, Ordering::Relaxed);
+    set_item_if_active(&context.state, job.id, |item| {
+        item.uploaded = initial_bytes;
+        item.resume = Some(initial_resume.clone());
+    });
+
+    let pending_parts: Arc<Vec<i32>> = Arc::new(
+        (0..initial_resume.total_parts)
+            .filter(|&p| !initial_resume.is_part_done(p))
+            .collect(),
+    );
+    let resume_state = Arc::new(Mutex::new(initial_resume));
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let completed_since_flush = Arc::new(AtomicUsize::new(0));
+
+    let worker_count = {
+        let is_big = resume_state.lock().is_big;
+        if is_big {
+            UPLOAD_WORKERS.min(pending_parts.len().max(1))
+        } else {
+            1
         }
     };
-    context.notifier.notify();
+
+    let mut tasks = FuturesUnordered::new();
+    for _ in 0..worker_count {
+        let client = context.client.clone();
+        let token = context.token.clone();
+        let counter = Arc::clone(&context.counter);
+        let state = Arc::clone(&context.state);
+        let persist = context.persist.clone();
+        let file_lock = Arc::clone(file_lock);
+        let pending_parts = Arc::clone(&pending_parts);
+        let resume_state = Arc::clone(&resume_state);
+        let next_idx = Arc::clone(&next_idx);
+        let completed_since_flush = Arc::clone(&completed_since_flush);
+        let job_id = job.id;
+        let file_size = job.size;
+
+        tasks.push(async move {
+            loop {
+                if token.is_cancelled() {
+                    return Err(UploadChunkError::Cancelled);
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(&part) = pending_parts.get(idx) else {
+                    return Ok(());
+                };
+                let (file_id, total_parts, is_big, offset, part_len) = {
+                    let guard = resume_state.lock();
+                    let offset = (part as u64).saturating_mul(u64::from(guard.part_size));
+                    let part_len = guard.part_byte_len(part, file_size) as usize;
+                    (
+                        guard.file_id,
+                        guard.total_parts,
+                        guard.is_big,
+                        offset,
+                        part_len,
+                    )
+                };
+                let bytes = read_part_at_offset(&file_lock, file_size, offset, part_len)
+                    .await
+                    .map_err(|e| UploadChunkError::Fatal(format!("Upload failed: {e}")))?;
+
+                let rpc_res = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(UploadChunkError::Cancelled),
+                    res = async {
+                        if is_big {
+                            client
+                                .invoke(&tl::functions::upload::SaveBigFilePart {
+                                    file_id,
+                                    file_part: part,
+                                    file_total_parts: total_parts,
+                                    bytes,
+                                })
+                                .await
+                        } else {
+                            client
+                                .invoke(&tl::functions::upload::SaveFilePart {
+                                    file_id,
+                                    file_part: part,
+                                    bytes,
+                                })
+                                .await
+                        }
+                    } => res,
+                };
+
+                match rpc_res {
+                    Ok(true) => {
+                        let (snapshot_resume, uploaded_now) = {
+                            let mut guard = resume_state.lock();
+                            guard.mark_part_done(part);
+                            let uploaded_now = guard.uploaded_bytes(file_size);
+                            (guard.clone(), uploaded_now)
+                        };
+                        counter.store(uploaded_now, Ordering::Relaxed);
+                        if completed_since_flush.fetch_add(1, Ordering::Relaxed) % 8 == 7 {
+                            set_item_if_active(&state, job_id, |item| {
+                                item.resume = Some(snapshot_resume.clone());
+                            });
+                            save_queue(&persist, &state);
+                        }
+                    }
+                    Ok(false) => {
+                        return Err(UploadChunkError::Fatal(
+                            "Telegram server failed to store uploaded data".into(),
+                        ));
+                    }
+                    Err(err) => {
+                        if token.is_cancelled() {
+                            return Err(UploadChunkError::Cancelled);
+                        }
+                        if let Some(seconds) = flood_wait(&err) {
+                            return Err(UploadChunkError::FloodWait(seconds));
+                        }
+                        if is_network_error(&err) {
+                            return Err(UploadChunkError::Network);
+                        }
+                        return Err(UploadChunkError::Fatal(format!("Upload failed: {err}")));
+                    }
+                }
+            }
+        });
+    }
+
+    let mut first_err: Option<UploadChunkError> = None;
+    while let Some(res) = tasks.next().await {
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+            // Cancel sibling part workers immediately if one worker hits an outage or fatal error.
+            if !matches!(first_err, Some(UploadChunkError::Cancelled)) {
+                context.token.cancel();
+            }
+        }
+    }
+
+    let final_resume = resume_state.lock().clone();
+    let final_uploaded = final_resume.uploaded_bytes(job.size);
+    context.counter.store(final_uploaded, Ordering::Relaxed);
+    {
+        let mut guard = context.state.write();
+        if let Some(item) = guard.queue.iter_mut().find(|i| i.id == job.id) {
+            item.resume = Some(final_resume.clone());
+            item.uploaded = final_uploaded;
+        }
+    }
+    save_queue(&context.persist, &context.state);
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    let name = if job.file_name.is_empty() {
+        "a".to_string()
+    } else {
+        job.file_name.clone()
+    };
+    let raw = if final_resume.is_big {
+        tl::types::InputFileBig {
+            id: final_resume.file_id,
+            parts: final_resume.total_parts,
+            name,
+        }
+        .into()
+    } else {
+        tl::types::InputFile {
+            id: final_resume.file_id,
+            parts: final_resume.total_parts,
+            name,
+            md5_checksum: final_resume.md5_hex.clone().unwrap_or_default(),
+        }
+        .into()
+    };
+    Ok((Uploaded::from_raw(raw), final_resume))
 }
 
 async fn open_file(
@@ -707,23 +1089,13 @@ fn is_network_error(error: &InvocationError) -> bool {
     matches!(error, InvocationError::Io(_))
 }
 
-fn is_network_io(error: &io::Error) -> bool {
-    // grammers wraps every failed MTProto invocation in io::Error::other, so
-    // an unwrapped error is a local file/read problem. Treating UnexpectedEof
-    // or a network-share timeout as an outage would pause and retry the same
-    // broken local file forever.
-    error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<InvocationError>())
-        .is_some_and(is_network_error)
-}
-
 /// Marks the current file as waiting and pauses the whole queue. The network
 /// monitor performs the matching automatic resume once connectivity returns.
 fn mark_network_wait(
     state: &Arc<RwLock<EngineSnapshot>>,
     notifier: &Notifier,
     cancel_tokens: &Mutex<HashMap<u64, CancellationToken>>,
+    persist: &PersistHandles,
     id: u64,
 ) {
     let ids = {
@@ -750,7 +1122,6 @@ fn mark_network_wait(
             if item.status.is_active() {
                 item.status = ItemStatus::Waiting;
                 item.speed_bps = 0.0;
-                item.uploaded = 0;
                 item.error = Some("Waiting for the internet connection to return".into());
                 ids.push(item.id);
             }
@@ -762,6 +1133,7 @@ fn mark_network_wait(
             token.cancel();
         }
     }
+    save_queue(persist, state);
     notifier.notify();
 }
 
@@ -773,70 +1145,6 @@ fn flood_wait(error: &InvocationError) -> Option<u64> {
         return Some(seconds as u64);
     }
     None
-}
-
-fn io_flood_wait(error: &io::Error) -> Option<u64> {
-    error
-        .get_ref()?
-        .downcast_ref::<InvocationError>()
-        .and_then(flood_wait)
-}
-
-/// Counts bytes as grammers reads them, and aborts the stream promptly on pause.
-struct ProgressReader<R> {
-    inner: R,
-    counter: Arc<AtomicU64>,
-    cancel: CancellationToken,
-    expected_size: u64,
-    read_total: u64,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.cancel.is_cancelled() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "upload paused by user",
-            )));
-        }
-        if buffer.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let before = buffer.filled().len();
-        match Pin::new(&mut this.inner).poll_read(cx, buffer) {
-            Poll::Ready(Ok(())) => {
-                let read = buffer.filled().len().saturating_sub(before);
-                if read == 0 && this.read_total < this.expected_size {
-                    // A one-part upload treats EOF as a valid short last part.
-                    // Reject a file that shrank after it was opened instead of
-                    // silently uploading a truncated document.
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "file ended before its queued size",
-                    )));
-                }
-                if read > 0 {
-                    let next_total = this.read_total.saturating_add(read as u64);
-                    if next_total > this.expected_size {
-                        buffer.set_filled(before);
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "file grew after it was queued",
-                        )));
-                    }
-                    this.read_total = next_total;
-                    this.counter.fetch_add(read as u64, Ordering::Relaxed);
-                }
-                Poll::Ready(Ok(()))
-            }
-            other => other,
-        }
-    }
 }
 
 /// Updates live speed/ETA numbers, totals and flood-wait countdowns.
@@ -930,18 +1238,25 @@ mod tests {
             io::ErrorKind::NetworkUnreachable,
             io::ErrorKind::HostUnreachable,
         ] {
-            let error = io::Error::other(InvocationError::Io(io::Error::from(kind)));
-            assert!(is_network_io(&error), "{kind:?}");
+            let err = InvocationError::Io(io::Error::from(kind));
+            assert!(is_network_error(&err), "{kind:?}");
         }
     }
 
     #[test]
     fn protocol_and_file_errors_are_not_network_errors() {
-        assert!(!is_network_io(&io::Error::from(io::ErrorKind::InvalidData)));
-        assert!(!is_network_io(&io::Error::from(io::ErrorKind::NotFound)));
-        assert!(!is_network_io(&io::Error::from(
-            io::ErrorKind::PermissionDenied
-        )));
+        assert!(!is_network_error(&InvocationError::Dropped("test drop")));
+        assert!(is_network_error(&InvocationError::Io(io::Error::from(
+            io::ErrorKind::InvalidData
+        ))));
+        let rpc_err = InvocationError::Rpc(grammers_client::sender::RpcError::from(
+            tl::types::RpcError {
+                error_code: 400,
+                error_message: "FILE_PARTS_INVALID".into(),
+            },
+        ));
+        assert!(!is_network_error(&rpc_err));
+        assert!(is_missing_parts_rpc(&rpc_err));
     }
 
     #[cfg(windows)]
@@ -984,58 +1299,62 @@ mod tests {
     }
 
     #[test]
-    fn progress_reader_counts_only_new_bytes_and_guards_size() {
-        use tokio::io::AsyncReadExt;
+    fn resume_state_tracks_parts_bytes_and_read_part_at_offset_guards_size() {
+        let total_size = UPLOAD_PART_SIZE as u64 * 2 + 123;
+        let mut resume = UploadResumeState::new(
+            42,
+            UPLOAD_PART_SIZE as u32,
+            3,
+            false,
+            Some("0123456789abcdef0123456789abcdef".into()),
+            1000,
+        );
+        assert!(resume.is_valid_for(total_size, UPLOAD_PART_SIZE as u32, 2000));
+        assert!(!resume.is_valid_for(
+            total_size,
+            UPLOAD_PART_SIZE as u32,
+            1000 + UploadResumeState::MAX_AGE_SECS + 1
+        ));
+        assert_eq!(resume.uploaded_bytes(total_size), 0);
+
+        resume.mark_part_done(0);
+        resume.mark_part_done(2);
+        assert!(resume.is_part_done(0));
+        assert!(!resume.is_part_done(1));
+        assert!(resume.is_part_done(2));
+        assert_eq!(
+            resume.uploaded_bytes(total_size),
+            UPLOAD_PART_SIZE as u64 + 123
+        );
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("amar-gram-upload-parts-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("chunked.bin");
+        std::fs::write(&file_path, b"hello_world").unwrap();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let counter = Arc::new(AtomicU64::new(0));
-            let cancel = CancellationToken::new();
-            let payload = b"hello";
-            let mut reader = ProgressReader {
-                inner: std::io::Cursor::new(&payload[..]),
-                counter: Arc::clone(&counter),
-                cancel,
-                expected_size: 5,
-                read_total: 0,
-            };
+            let file = tokio::fs::File::open(&file_path).await.unwrap();
+            let lock = AsyncMutex::new(file);
+            let slice = read_part_at_offset(&lock, 11, 6, 5).await.unwrap();
+            assert_eq!(&slice, b"world");
 
-            // Pre-fill a buffer before calling poll_read; ProgressReader must
-            // only count newly appended bytes, not the pre-existing prefix.
-            let mut raw = [b'X', b'X', 0, 0, 0, 0, 0];
-            let mut read_buf = ReadBuf::new(&mut raw);
-            read_buf.set_filled(2);
-            std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read(cx, &mut read_buf))
-                .await
-                .unwrap();
-            assert_eq!(counter.load(Ordering::Relaxed), 5);
-            assert_eq!(read_buf.filled(), b"XXhello");
+            let md5 = compute_file_md5(&lock, 11).await.unwrap();
+            assert_eq!(md5.len(), 32);
 
-            // Shrunk stream must return UnexpectedEof.
-            let mut short_reader = ProgressReader {
-                inner: std::io::Cursor::new(b"hi"),
-                counter: Arc::new(AtomicU64::new(0)),
-                cancel: CancellationToken::new(),
-                expected_size: 10,
-                read_total: 0,
-            };
-            let mut sink = Vec::new();
-            let err = short_reader.read_to_end(&mut sink).await.unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            let err_short = read_part_at_offset(&lock, 20, 0, 5).await.unwrap_err();
+            assert_eq!(err_short.kind(), io::ErrorKind::UnexpectedEof);
 
-            // Grown stream must return InvalidData.
-            let mut grown_reader = ProgressReader {
-                inner: std::io::Cursor::new(b"too_long"),
-                counter: Arc::new(AtomicU64::new(0)),
-                cancel: CancellationToken::new(),
-                expected_size: 3,
-                read_total: 0,
-            };
-            let mut sink2 = Vec::new();
-            let err = grown_reader.read_to_end(&mut sink2).await.unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let err_grown = read_part_at_offset(&lock, 5, 0, 5).await.unwrap_err();
+            assert_eq!(err_grown.kind(), io::ErrorKind::InvalidData);
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

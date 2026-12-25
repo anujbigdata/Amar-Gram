@@ -97,6 +97,7 @@ pub struct AppPaths {
     pub config: PathBuf,
     pub session: PathBuf,
     pub queue: PathBuf,
+    pub downloads: PathBuf,
     pub ui_prefs: PathBuf,
 }
 
@@ -154,6 +155,7 @@ impl AppPaths {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            downloads: dir.join("downloads.json"),
             ui_prefs: dir.join("ui_prefs.json"),
             dir,
         }
@@ -194,11 +196,14 @@ impl AppPaths {
         is_encrypted_file(&self.config)
             || is_encrypted_file(&self.session)
             || is_encrypted_file(&self.queue)
+            || is_encrypted_file(&self.downloads)
     }
 
-    /// True if `config.json` or `queue.json` already uses DPAPI encryption.
+    /// True if `config.json`, `queue.json`, or `downloads.json` already uses DPAPI encryption.
     pub(crate) fn has_encrypted_state_excluding_session(&self) -> bool {
-        is_encrypted_file(&self.config) || is_encrypted_file(&self.queue)
+        is_encrypted_file(&self.config)
+            || is_encrypted_file(&self.queue)
+            || is_encrypted_file(&self.downloads)
     }
 
     pub fn load_config(&self) -> ApiConfig {
@@ -528,6 +533,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            downloads: dir.join("downloads.json"),
             ui_prefs: dir.join("ui_prefs.json"),
             dir: dir.clone(),
         };

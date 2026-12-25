@@ -1,23 +1,53 @@
 //! Telegram file download queue controller and safe filesystem destination handling.
 
 use std::collections::{HashMap, HashSet};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grammers_client::media::{Document, Media, Photo};
 use grammers_client::tl;
 use grammers_client::{Client, InvocationError};
 use grammers_session::types::{PeerKind, PeerRef};
 use parking_lot::{Mutex, RwLock};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::Notifier;
+use crate::persist::{PersistHandles, save_downloads};
 use crate::types::{DownloadItem, DownloadStatus, EngineSnapshot};
+
+pub(crate) const DOWNLOAD_CHUNK_BYTES: u64 = 512 * 1024;
+
+pub(crate) fn deterministic_part_path(dir: &Path, chat_id: i64, message_id: i32) -> PathBuf {
+    dir.join(format!(
+        ".amargram-dl-{:016x}-{}.part",
+        chat_id as u64,
+        message_id.max(0)
+    ))
+}
+
+pub(crate) fn aligned_resume_position(existing_len: u64, expected_size: u64) -> (u64, i32) {
+    let capped = if expected_size > 0 {
+        existing_len.min(expected_size)
+    } else {
+        existing_len
+    };
+    let mut chunks = capped / DOWNLOAD_CHUNK_BYTES;
+    if expected_size > 0
+        && chunks > 0
+        && chunks.saturating_mul(DOWNLOAD_CHUNK_BYTES) >= expected_size
+    {
+        chunks -= 1;
+    }
+    let aligned_offset = chunks.saturating_mul(DOWNLOAD_CHUNK_BYTES);
+    let skip = i32::try_from(chunks).unwrap_or(i32::MAX);
+    (aligned_offset, skip)
+}
 
 pub struct DownloadController {
     pub state: Arc<RwLock<EngineSnapshot>>,
@@ -28,6 +58,7 @@ pub struct DownloadController {
     pub cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     pub progress: Arc<Mutex<HashMap<u64, Arc<AtomicU64>>>>,
     pub wake: Arc<Notify>,
+    pub persist: PersistHandles,
 }
 
 struct DownloadDispatch {
@@ -42,7 +73,8 @@ struct DownloadDispatch {
 impl DownloadController {
     pub async fn run(self) {
         let mut tasks: JoinSet<()> = JoinSet::new();
-        let mut last_tick = std::time::Instant::now();
+        let mut last_tick = Instant::now();
+        let mut last_persist = Instant::now();
 
         loop {
             let (online, authenticated) = {
@@ -60,6 +92,7 @@ impl DownloadController {
                     let media_cache = Arc::clone(&self.media_cache);
                     let cancel_tokens = Arc::clone(&self.cancel_tokens);
                     let progress = Arc::clone(&self.progress);
+                    let persist = self.persist.clone();
                     tasks.spawn(async move {
                         run_download(
                             state,
@@ -67,6 +100,7 @@ impl DownloadController {
                             media_cache,
                             cancel_tokens,
                             progress,
+                            persist,
                             dispatch,
                         )
                         .await;
@@ -74,10 +108,13 @@ impl DownloadController {
                 }
             }
 
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             let elapsed = now.duration_since(last_tick).as_secs_f64().max(0.05);
             last_tick = now;
-            self.update_progress(elapsed);
+            if self.update_progress(elapsed) && last_persist.elapsed() >= Duration::from_secs(4) {
+                save_downloads(&self.persist, &self.state);
+                last_persist = Instant::now();
+            }
 
             tokio::select! {
                 joined = tasks.join_next(), if !tasks.is_empty() => {
@@ -104,6 +141,12 @@ impl DownloadController {
             let peer = match self.peer_refs.lock().get(&chat_id).copied() {
                 Some(peer) => peer,
                 None => {
+                    // During startup, restored downloads can become eligible before
+                    // initial dialog/contact/call lists finish loading. Wait until
+                    // initial sync finishes before marking a peer missing.
+                    if state.chats_loading || state.contacts_loading || state.calls_loading {
+                        return None;
+                    }
                     state.downloads[index].status = DownloadStatus::Failed;
                     state.downloads[index].error = Some("Chat is no longer available".into());
                     self.notifier.notify();
@@ -112,7 +155,6 @@ impl DownloadController {
             };
             let item = &mut state.downloads[index];
             item.status = DownloadStatus::Downloading;
-            item.downloaded = 0;
             item.speed_bps = 0.0;
             item.error = None;
             (item.clone(), peer)
@@ -124,7 +166,7 @@ impl DownloadController {
             .get(&(item.chat_id, item.message_id))
             .cloned();
         let token = CancellationToken::new();
-        let counter = Arc::new(AtomicU64::new(0));
+        let counter = Arc::new(AtomicU64::new(item.downloaded));
         self.cancel_tokens.lock().insert(item.id, token.clone());
         self.progress.lock().insert(item.id, Arc::clone(&counter));
 
@@ -138,11 +180,11 @@ impl DownloadController {
         })
     }
 
-    fn update_progress(&self, elapsed: f64) {
+    fn update_progress(&self, elapsed: f64) -> bool {
         let mut repaint = false;
         let counters = self.progress.lock();
         if counters.is_empty() {
-            return;
+            return false;
         }
         {
             let mut state = self.state.write();
@@ -166,6 +208,7 @@ impl DownloadController {
         if repaint {
             self.notifier.notify();
         }
+        repaint
     }
 }
 
@@ -175,10 +218,11 @@ async fn run_download(
     media_cache: Arc<Mutex<HashMap<(i64, i32), Media>>>,
     cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     progress: Arc<Mutex<HashMap<u64, Arc<AtomicU64>>>>,
+    persist: PersistHandles,
     dispatch: DownloadDispatch,
 ) {
     let id = dispatch.item.id;
-    download_one(&state, &notifier, &media_cache, &dispatch).await;
+    download_one(&state, &notifier, &media_cache, &persist, &dispatch).await;
     let mut progress_map = progress.lock();
     if progress_map
         .get(&id)
@@ -188,6 +232,7 @@ async fn run_download(
         cancel_tokens.lock().remove(&id);
     }
     drop(progress_map);
+    save_downloads(&persist, &state);
     notifier.notify();
 }
 
@@ -195,6 +240,7 @@ async fn download_one(
     state: &Arc<RwLock<EngineSnapshot>>,
     notifier: &Notifier,
     media_cache: &Arc<Mutex<HashMap<(i64, i32), Media>>>,
+    persist: &PersistHandles,
     dispatch: &DownloadDispatch,
 ) {
     let id = dispatch.item.id;
@@ -218,6 +264,16 @@ async fn download_one(
                     );
                     return;
                 }
+                Err(InvocationError::Io(err)) => {
+                    mark_download_waiting(
+                        state,
+                        notifier,
+                        id,
+                        dispatch.counter.load(Ordering::Relaxed),
+                        format!("Download interrupted: {err}"),
+                    );
+                    return;
+                }
                 Err(err) => {
                     mark_failed(state, id, format!("Could not locate file: {err}"));
                     return;
@@ -225,6 +281,14 @@ async fn download_one(
             }
         }
     };
+
+    let expected_size = media.size().map(|s| s as u64).unwrap_or(dispatch.item.size);
+    if expected_size > dispatch.item.size {
+        let mut guard = state.write();
+        if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id) {
+            item.size = expected_size;
+        }
+    }
 
     let Some(parent_dir) = dispatch.item.dest_path.parent().map(Path::to_path_buf) else {
         mark_failed(state, id, "Invalid destination folder".into());
@@ -260,22 +324,48 @@ async fn download_one(
         Ok(_) => {}
     }
 
-    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
-    let part_seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let part_path = parent_dir.join(format!(".gram-dl-{pid}-{id}-{part_seq}.part"));
+    let part_path = dispatch
+        .item
+        .part_path
+        .clone()
+        .filter(|p| crate::path_safety::is_safe_local_path(p))
+        .unwrap_or_else(|| {
+            deterministic_part_path(&parent_dir, dispatch.item.chat_id, dispatch.item.message_id)
+        });
+    if let Some(part_parent) = part_path.parent() {
+        if let Err(err) = crate::path_safety::ensure_no_reparse_ancestors(part_parent) {
+            mark_failed(state, id, format!("Partial file folder is not safe: {err}"));
+            return;
+        }
+        if let Err(err) = tokio::fs::create_dir_all(part_parent).await {
+            mark_failed(state, id, format!("Could not create partial folder: {err}"));
+            return;
+        }
+    }
+    {
+        let mut guard = state.write();
+        if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id) {
+            item.part_path = Some(part_path.clone());
+        }
+    }
 
     let mut attempt = 0;
     loop {
         if dispatch.token.is_cancelled() {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            sync_cancelled_download(
+                state,
+                id,
+                dispatch.counter.load(Ordering::Relaxed),
+                &part_path,
+            )
+            .await;
             return;
         }
-        dispatch.counter.store(0, Ordering::Relaxed);
         match stream_to_part(
             &dispatch.client,
             &media,
             &part_path,
+            expected_size,
             &dispatch.counter,
             &dispatch.token,
         )
@@ -283,7 +373,7 @@ async fn download_one(
         {
             Ok(bytes_written) => {
                 // If the user paused or removed the download right as the stream
-                // finished, discard the temp part instead of finalizing onto disk.
+                // finished, keep/discard the temp part cleanly instead of finalizing.
                 let still_downloading = !dispatch.token.is_cancelled()
                     && state
                         .read()
@@ -292,7 +382,7 @@ async fn download_one(
                         .find(|i| i.id == id)
                         .is_some_and(|i| i.status == DownloadStatus::Downloading);
                 if !still_downloading {
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                    sync_cancelled_download(state, id, bytes_written, &part_path).await;
                     return;
                 }
                 // Reserve the final name only after the transfer completes. Doing
@@ -304,11 +394,16 @@ async fn download_one(
                 {
                     Ok(path) => path,
                     Err(err) => {
-                        let _ = tokio::fs::remove_file(&part_path).await;
                         mark_failed(state, id, format!("Could not save file: {err}"));
                         return;
                     }
                 };
+                {
+                    persist.saved_catalog.lock().insert(
+                        (dispatch.item.chat_id, dispatch.item.message_id),
+                        final_path.clone(),
+                    );
+                }
                 let mut guard = state.write();
                 if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id)
                     && item.status == DownloadStatus::Downloading
@@ -318,22 +413,35 @@ async fn download_one(
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| item.file_name.clone());
-                    item.dest_path = final_path;
+                    item.dest_path = final_path.clone();
+                    item.part_path = None;
                     item.downloaded = bytes_written;
                     item.size = item.size.max(bytes_written);
                     item.speed_bps = 0.0;
                     item.error = None;
                 }
+                let mut saved = (*guard.saved_files).clone();
+                saved.insert(
+                    (dispatch.item.chat_id, dispatch.item.message_id),
+                    final_path,
+                );
+                guard.saved_files = Arc::new(saved);
+                drop(guard);
                 notifier.notify();
                 return;
             }
             Err(DownloadStreamError::Cancelled) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                sync_cancelled_download(
+                    state,
+                    id,
+                    dispatch.counter.load(Ordering::Relaxed),
+                    &part_path,
+                )
+                .await;
                 return;
             }
             Err(DownloadStreamError::FileRefExpired) if attempt == 0 => {
                 attempt += 1;
-                let _ = tokio::fs::remove_file(&part_path).await;
                 if let Ok(Some(fresh)) =
                     fetch_message_media(&dispatch.client, dispatch.peer, dispatch.item.message_id)
                         .await
@@ -345,43 +453,40 @@ async fn download_one(
                     media = fresh;
                     continue;
                 }
-                mark_failed(
+                mark_failed_preserving_progress(
                     state,
                     id,
+                    dispatch.counter.load(Ordering::Relaxed),
                     "Telegram file reference expired; try refreshing".into(),
                 );
                 return;
             }
             Err(DownloadStreamError::FileRefExpired) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                mark_failed(
+                mark_failed_preserving_progress(
                     state,
                     id,
+                    dispatch.counter.load(Ordering::Relaxed),
                     "Telegram file reference expired; try refreshing".into(),
                 );
                 return;
             }
             Err(DownloadStreamError::Network(msg)) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                let mut guard = state.write();
-                if !guard.network_online {
-                    if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id)
-                        && item.status == DownloadStatus::Downloading
-                    {
-                        item.status = DownloadStatus::Queued;
-                        item.downloaded = 0;
-                        item.speed_bps = 0.0;
-                        item.error = Some("Waiting for internet connection".into());
-                    }
-                    return;
-                }
-                drop(guard);
-                mark_failed(state, id, msg);
+                mark_download_waiting(
+                    state,
+                    notifier,
+                    id,
+                    dispatch.counter.load(Ordering::Relaxed),
+                    msg,
+                );
                 return;
             }
             Err(DownloadStreamError::Other(msg)) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                mark_failed(state, id, msg);
+                mark_failed_preserving_progress(
+                    state,
+                    id,
+                    dispatch.counter.load(Ordering::Relaxed),
+                    msg,
+                );
                 return;
             }
         }
@@ -399,25 +504,60 @@ async fn stream_to_part(
     client: &Client,
     media: &Media,
     part_path: &Path,
+    expected_size: u64,
     counter: &Arc<AtomicU64>,
     token: &CancellationToken,
 ) -> Result<u64, DownloadStreamError> {
+    if let Ok(meta) = tokio::fs::symlink_metadata(part_path).await
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(DownloadStreamError::Other(
+            "Partial download path must be a regular file".into(),
+        ));
+    }
+
     let mut file = tokio::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .open(part_path)
         .await
-        .map_err(|e| DownloadStreamError::Other(format!("Could not create temp file: {e}")))?;
+        .map_err(|e| DownloadStreamError::Other(format!("Could not open partial file: {e}")))?;
+
+    let existing_len = file
+        .metadata()
+        .await
+        .map_err(|e| DownloadStreamError::Other(format!("Could not inspect partial file: {e}")))?
+        .len();
+    let (aligned_offset, skip_chunks) = aligned_resume_position(existing_len, expected_size);
+    if existing_len != aligned_offset {
+        file.set_len(aligned_offset).await.map_err(|e| {
+            DownloadStreamError::Other(format!("Could not align partial file: {e}"))
+        })?;
+    }
+    file.seek(SeekFrom::Start(aligned_offset))
+        .await
+        .map_err(|e| DownloadStreamError::Other(format!("Could not seek partial file: {e}")))?;
+
+    let mut total = aligned_offset;
+    counter.store(total, Ordering::Relaxed);
 
     let mut download = client.iter_download(media);
-    let mut total = 0u64;
+    if skip_chunks > 0 {
+        download = download.skip_chunks(skip_chunks);
+    }
 
     loop {
         if token.is_cancelled() {
+            let _ = file.flush().await;
             return Err(DownloadStreamError::Cancelled);
         }
         let next = tokio::select! {
-            _ = token.cancelled() => return Err(DownloadStreamError::Cancelled),
+            _ = token.cancelled() => {
+                let _ = file.flush().await;
+                return Err(DownloadStreamError::Cancelled);
+            }
             res = download.next() => res,
         };
         match next {
@@ -430,14 +570,17 @@ async fn stream_to_part(
             }
             Ok(None) => break,
             Err(InvocationError::Rpc(rpc)) if rpc.name.contains("FILE_REFERENCE") => {
+                let _ = file.flush().await;
                 return Err(DownloadStreamError::FileRefExpired);
             }
             Err(InvocationError::Io(err)) => {
+                let _ = file.flush().await;
                 return Err(DownloadStreamError::Network(format!(
                     "Download interrupted: {err}"
                 )));
             }
             Err(err) => {
+                let _ = file.flush().await;
                 return Err(DownloadStreamError::Other(format!(
                     "Download failed: {err}"
                 )));
@@ -449,6 +592,80 @@ async fn stream_to_part(
         .await
         .map_err(|e| DownloadStreamError::Other(format!("Flush failed: {e}")))?;
     Ok(total)
+}
+
+async fn sync_cancelled_download(
+    state: &Arc<RwLock<EngineSnapshot>>,
+    id: u64,
+    downloaded: u64,
+    part_path: &Path,
+) {
+    let still_present = {
+        let mut guard = state.write();
+        if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id) {
+            item.downloaded = if item.size > 0 {
+                downloaded.min(item.size)
+            } else {
+                downloaded
+            };
+            item.speed_bps = 0.0;
+            true
+        } else {
+            false
+        }
+    };
+    if !still_present {
+        let _ = tokio::fs::remove_file(part_path).await;
+    }
+}
+
+fn mark_download_waiting(
+    state: &Arc<RwLock<EngineSnapshot>>,
+    notifier: &Notifier,
+    id: u64,
+    downloaded: u64,
+    msg: String,
+) {
+    let mut guard = state.write();
+    guard.network_online = false;
+    if let Some(item) = guard.downloads.iter_mut().find(|i| i.id == id)
+        && matches!(
+            item.status,
+            DownloadStatus::Downloading | DownloadStatus::Queued | DownloadStatus::Waiting
+        )
+    {
+        item.status = DownloadStatus::Waiting;
+        item.downloaded = if item.size > 0 {
+            downloaded.min(item.size)
+        } else {
+            downloaded
+        };
+        item.speed_bps = 0.0;
+        item.error = Some(format!("{msg} · waiting for internet to resume"));
+    }
+    drop(guard);
+    notifier.notify();
+}
+
+fn mark_failed_preserving_progress(
+    state: &Arc<RwLock<EngineSnapshot>>,
+    id: u64,
+    downloaded: u64,
+    error: String,
+) {
+    let mut state = state.write();
+    if let Some(item) = state.downloads.iter_mut().find(|i| i.id == id)
+        && item.status == DownloadStatus::Downloading
+    {
+        item.status = DownloadStatus::Failed;
+        item.downloaded = if item.size > 0 {
+            downloaded.min(item.size)
+        } else {
+            downloaded
+        };
+        item.speed_bps = 0.0;
+        item.error = Some(error);
+    }
 }
 
 async fn fetch_message_media(
@@ -802,5 +1019,21 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), b"folder");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aligned_resume_position_truncates_partial_chunks_and_avoids_eof_skip() {
+        assert_eq!(aligned_resume_position(0, 1_000_000), (0, 0));
+        assert_eq!(aligned_resume_position(300_000, 1_000_000), (0, 0));
+        assert_eq!(
+            aligned_resume_position(DOWNLOAD_CHUNK_BYTES + 12_345, 2_000_000),
+            (DOWNLOAD_CHUNK_BYTES, 1)
+        );
+        // Exact multiple of chunk size equal to total size backs off by one chunk
+        // so Telegram GetFile is never invoked at offset == file_size.
+        assert_eq!(
+            aligned_resume_position(DOWNLOAD_CHUNK_BYTES * 2, DOWNLOAD_CHUNK_BYTES * 2),
+            (DOWNLOAD_CHUNK_BYTES, 1)
+        );
     }
 }

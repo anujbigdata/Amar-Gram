@@ -11,6 +11,7 @@ mod download;
 mod engine;
 mod natural;
 mod path_safety;
+mod persist;
 mod session;
 mod types;
 mod upload;
@@ -29,8 +30,8 @@ pub use types::{
     AccountInfo, AudioFormat, AuthState, CallDirection, CallSummary, ChatFileFilter, ChatFolder,
     ChatKind, ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand,
     EngineSnapshot, FolderIconKind, ImageFormat, ItemStatus, NewChatKind, ParseMode,
-    RemoteFileSummary, TopicSummary, UploadItem, UploadMode, UploadSettings, VideoFormat,
-    format_bytes, format_eta, format_speed, now_unix,
+    RemoteFileSummary, TopicSummary, UploadItem, UploadMode, UploadResumeState, UploadSettings,
+    VideoFormat, format_bytes, format_eta, format_speed, now_unix,
 };
 pub use uploader_media::MediaKind;
 

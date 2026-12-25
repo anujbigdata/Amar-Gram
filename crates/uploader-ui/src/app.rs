@@ -447,6 +447,137 @@ impl UploaderApp {
             duration_secs: Some(265),
             date_unix: now_unix() as i64 - 1800,
         }];
+
+        if std::env::var_os("AMARGRAM_QA_PREVIEW_SAMPLES").is_some() {
+            use std::collections::HashMap;
+            use uploader_engine::MediaKind;
+            let dl_dir = self.snapshot.download_dir.clone();
+            let saved_video = dl_dir.join("01_Course_Intro.mp4");
+            let mut saved_map = HashMap::new();
+            saved_map.insert((2, 101), saved_video.clone());
+            self.snapshot.saved_files = Arc::new(saved_map);
+
+            self.snapshot.chat_files_chat = Some(2);
+            self.snapshot.chat_files = vec![
+                RemoteFileSummary {
+                    chat_id: 2,
+                    chat_title: "Amar Gram Releases".into(),
+                    message_id: 101,
+                    file_name: "01_Course_Intro.mp4".into(),
+                    size: 185 * 1024 * 1024,
+                    mime: "video/mp4".into(),
+                    kind: MediaKind::Video,
+                    date_unix: (now_unix() as i64 - 7200) as i32,
+                    caption: "Introduction & setup".into(),
+                },
+                RemoteFileSummary {
+                    chat_id: 2,
+                    chat_title: "Amar Gram Releases".into(),
+                    message_id: 102,
+                    file_name: "02_Distributed_Storage_Deep_Dive.mp4".into(),
+                    size: 512 * 1024 * 1024,
+                    mime: "video/mp4".into(),
+                    kind: MediaKind::Video,
+                    date_unix: (now_unix() as i64 - 3600) as i32,
+                    caption: "Resumable chunks walkthrough".into(),
+                },
+                RemoteFileSummary {
+                    chat_id: 2,
+                    chat_title: "Amar Gram Releases".into(),
+                    message_id: 103,
+                    file_name: "03_Notes_And_Diagrams.pdf".into(),
+                    size: 24 * 1024 * 1024,
+                    mime: "application/pdf".into(),
+                    kind: MediaKind::Document,
+                    date_unix: (now_unix() as i64 - 1800) as i32,
+                    caption: String::new(),
+                },
+            ];
+
+            self.snapshot.downloads = vec![
+                DownloadItem {
+                    id: 1,
+                    chat_id: 2,
+                    message_id: 101,
+                    file_name: "01_Course_Intro.mp4".into(),
+                    dest_path: saved_video,
+                    part_path: None,
+                    size: 185 * 1024 * 1024,
+                    kind: MediaKind::Video,
+                    status: DownloadStatus::Completed,
+                    downloaded: 185 * 1024 * 1024,
+                    speed_bps: 0.0,
+                    error: None,
+                },
+                DownloadItem {
+                    id: 2,
+                    chat_id: 2,
+                    message_id: 102,
+                    file_name: "02_Distributed_Storage_Deep_Dive.mp4".into(),
+                    dest_path: dl_dir.join("02_Distributed_Storage_Deep_Dive.mp4"),
+                    part_path: None,
+                    size: 512 * 1024 * 1024,
+                    kind: MediaKind::Video,
+                    status: DownloadStatus::Downloading,
+                    downloaded: 196 * 1024 * 1024,
+                    speed_bps: 8.4 * 1024.0 * 1024.0,
+                    error: None,
+                },
+                DownloadItem {
+                    id: 3,
+                    chat_id: 2,
+                    message_id: 104,
+                    file_name: "04_Interrupted_Session.mp4".into(),
+                    dest_path: dl_dir.join("04_Interrupted_Session.mp4"),
+                    part_path: None,
+                    size: 320 * 1024 * 1024,
+                    kind: MediaKind::Video,
+                    status: DownloadStatus::Waiting,
+                    downloaded: 112 * 1024 * 1024,
+                    speed_bps: 0.0,
+                    error: None,
+                },
+            ];
+
+            self.snapshot.queue_running = true;
+            self.snapshot.aggregate_speed = 6.2 * 1024.0 * 1024.0;
+            self.snapshot.total_bytes = 640 * 1024 * 1024;
+            self.snapshot.uploaded_bytes = 244 * 1024 * 1024;
+            self.snapshot.queue = vec![
+                UploadItem::qa_preview(
+                    1,
+                    "Lecture_01_Overview.mp4",
+                    dl_dir.join("Lecture_01_Overview.mp4"),
+                    512 * 1024 * 1024,
+                    "video/mp4",
+                    MediaKind::Video,
+                    ItemStatus::Uploading,
+                    180 * 1024 * 1024,
+                    6.2 * 1024.0 * 1024.0,
+                ),
+                UploadItem::qa_preview(
+                    2,
+                    "Lecture_02_PartResume.mp4",
+                    dl_dir.join("Lecture_02_PartResume.mp4"),
+                    128 * 1024 * 1024,
+                    "video/mp4",
+                    MediaKind::Video,
+                    ItemStatus::Paused,
+                    64 * 1024 * 1024,
+                    0.0,
+                ),
+            ];
+        }
+
+        if let Some(tab) = std::env::var("AMARGRAM_QA_TAB").ok().as_deref() {
+            let next_tab = match tab {
+                "chat_files" => WorkspaceTab::ChatFiles,
+                "downloads" => WorkspaceTab::Downloads,
+                _ => WorkspaceTab::Upload,
+            };
+            self.workspace_tab = next_tab;
+            self.last_workspace_tab = next_tab;
+        }
     }
 
     fn sync(&mut self, ctx: &egui::Context) {
@@ -3449,17 +3580,39 @@ impl UploaderApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let has_files = !self.snapshot.chat_files.is_empty();
-                        if widgets::primary_button(
+                        let saved_map = &self.snapshot.saved_files;
+                        let downloadable_count = self
+                            .snapshot
+                            .chat_files
+                            .iter()
+                            .filter(|file| {
+                                !saved_map.contains_key(&(file.chat_id, file.message_id))
+                                    && !self.snapshot.downloads.iter().any(|d| {
+                                        d.chat_id == file.chat_id
+                                            && d.message_id == file.message_id
+                                            && matches!(
+                                                d.status,
+                                                DownloadStatus::Queued
+                                                    | DownloadStatus::Downloading
+                                                    | DownloadStatus::Waiting
+                                            )
+                                    })
+                            })
+                            .count();
+                        let dl_all_btn = widgets::primary_button(
                             ui,
                             p,
                             "Download all",
                             Some(Icon::Download),
-                            has_files,
-                        )
-                        .clicked()
-                        {
+                            downloadable_count > 0,
+                        );
+                        if dl_all_btn.clicked() {
                             self.send(EngineCommand::DownloadAllVisibleFiles);
+                        }
+                        if !self.snapshot.chat_files.is_empty() && downloadable_count == 0 {
+                            dl_all_btn.on_disabled_hover_text(
+                                "All visible files are already downloaded or queued",
+                            );
                         }
                         if widgets::icon_button(ui, p, Icon::Refresh, "Refresh chat files")
                             .clicked()
@@ -3597,8 +3750,10 @@ impl UploaderApp {
         let available = (ui.available_height() - 28.0).max(120.0);
         let files = self.snapshot.chat_files.clone();
         let downloads = self.snapshot.downloads.clone();
+        let saved_files = Arc::clone(&self.snapshot.saved_files);
         let mut download_msg_id = None;
         let mut pause_dl_id = None;
+        let mut resume_dl_id = None;
         let mut load_more = false;
         let mut reveal_path: Option<PathBuf> = None;
 
@@ -3613,10 +3768,14 @@ impl UploaderApp {
                         .iter()
                         .rev()
                         .find(|d| d.chat_id == file.chat_id && d.message_id == file.message_id);
-                    match remote_file_row(ui, p, file, dl) {
+                    let saved_path = saved_files
+                        .get(&(file.chat_id, file.message_id))
+                        .map(PathBuf::as_path);
+                    match remote_file_row(ui, p, file, dl, saved_path) {
                         RemoteFileAction::None => {}
                         RemoteFileAction::Download => download_msg_id = Some(file.message_id),
                         RemoteFileAction::Pause(id) => pause_dl_id = Some(id),
+                        RemoteFileAction::Resume(id) => resume_dl_id = Some(id),
                         RemoteFileAction::Reveal(path) => reveal_path = Some(path),
                     }
                 }
@@ -3644,6 +3803,9 @@ impl UploaderApp {
         if let Some(download_id) = pause_dl_id {
             self.send(EngineCommand::PauseDownload { download_id });
         }
+        if let Some(download_id) = resume_dl_id {
+            self.send(EngineCommand::ResumeDownload { download_id });
+        }
         if let Some(path) = reveal_path
             && let Some(parent) = path.parent()
         {
@@ -3667,11 +3829,41 @@ impl UploaderApp {
         _destination: Option<&ChatSummary>,
     ) {
         let total = self.snapshot.downloads.len();
-        let active = self.snapshot.active_download_count();
+        let active_downloading = self
+            .snapshot
+            .downloads
+            .iter()
+            .filter(|d| d.status.is_active())
+            .count();
+        let queued_dl = self
+            .snapshot
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Queued)
+            .count();
+        let active = active_downloading + queued_dl;
+        let waiting = self
+            .snapshot
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Waiting)
+            .count();
+        let paused = self
+            .snapshot
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Paused)
+            .count();
         let completed = self.snapshot.completed_download_count();
+        let downloaded_bytes = self.snapshot.downloaded_bytes();
+        let total_bytes = self.snapshot.download_total_bytes();
         let speed = self.snapshot.download_speed();
         let progress = self.snapshot.overall_download_progress();
-        let percent = (progress * 100.0).round() as i32;
+        let percent_label = format_percent_label(
+            downloaded_bytes,
+            total_bytes,
+            total > 0 && completed == total,
+        );
 
         let card = theme::card_frame(p)
             .inner_margin(Margin::symmetric(16, 14))
@@ -3679,6 +3871,8 @@ impl UploaderApp {
                 ui.horizontal(|ui| {
                     let dot_color = if active > 0 {
                         p.accent
+                    } else if waiting > 0 || paused > 0 {
+                        p.warning
                     } else if total > 0 && completed == total {
                         p.success
                     } else {
@@ -3686,10 +3880,18 @@ impl UploaderApp {
                     };
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                     ui.painter().circle_filled(rect.center(), 4.0, dot_color);
-                    let headline = if active > 0 {
-                        format!("Downloading {}", files_word(active))
+                    let headline = if active_downloading > 0 {
+                        format!("Downloading {}", files_word(active_downloading))
+                    } else if queued_dl > 0 {
+                        format!("{} queued for download", files_word(queued_dl))
+                    } else if waiting > 0 && !self.snapshot.network_online {
+                        "Offline · downloads held for auto-resume".to_string()
+                    } else if waiting > 0 {
+                        "Reconnecting downloads…".to_string()
                     } else if total > 0 && completed == total {
                         "All downloads saved".to_string()
+                    } else if paused > 0 {
+                        format!("Paused · {} waiting", files_word(paused))
                     } else if total > 0 {
                         format!("{} in download history", files_word(total))
                     } else {
@@ -3709,7 +3911,7 @@ impl UploaderApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("{percent}%"))
+                            RichText::new(percent_label)
                                 .font(theme::tabular(17.0))
                                 .color(if total == 0 { p.faint } else { p.text }),
                         );
@@ -3729,7 +3931,20 @@ impl UploaderApp {
                     6.0,
                     active > 0,
                 );
-                ui.add_space(9.0);
+                ui.add_space(7.0);
+                let byte_summary = if total == 0 {
+                    "No downloads queued yet".to_string()
+                } else {
+                    format!(
+                        "{} of {} saved · {} / {}",
+                        completed,
+                        files_word(total),
+                        format_bytes(downloaded_bytes),
+                        format_bytes(total_bytes),
+                    )
+                };
+                ui.label(RichText::new(byte_summary).size(11.0).color(p.muted));
+                ui.add_space(5.0);
                 let folder_label = format!("Folder: {}", self.snapshot.download_dir.display());
                 widgets::row_label_actions(
                     ui,
@@ -3900,7 +4115,11 @@ impl UploaderApp {
             .filter(|item| item.status == ItemStatus::RateLimited)
             .count();
         let has_work = pending + paused + failed + active + rate_limited > 0;
-        let percent = (snapshot.overall_progress() * 100.0).round() as i32;
+        let percent_label = format_percent_label(
+            snapshot.uploaded_bytes,
+            snapshot.total_bytes,
+            total > 0 && completed == total,
+        );
         let status_color = if active > 0 {
             p.accent
         } else if paused > 0 {
@@ -3954,7 +4173,7 @@ impl UploaderApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("{percent}%"))
+                            RichText::new(percent_label)
                                 .font(theme::tabular(17.0))
                                 .color(if total == 0 { p.faint } else { p.text }),
                         );
@@ -3974,22 +4193,27 @@ impl UploaderApp {
                     6.0,
                     snapshot.queue_running && active > 0,
                 );
-                ui.add_space(9.0);
-                let detail = if total == 0 {
-                    "No files queued yet".to_string()
-                } else {
-                    format!(
+                ui.add_space(7.0);
+                if total > 0 {
+                    let detail = format!(
                         "{} of {} delivered · {} / {} · {} remaining",
                         completed,
                         files_word(total),
                         format_bytes(snapshot.uploaded_bytes),
                         format_bytes(snapshot.total_bytes),
                         snapshot.queued_count()
-                    )
+                    );
+                    ui.label(RichText::new(detail).size(11.0).color(p.muted));
+                    ui.add_space(5.0);
+                }
+                let action_caption = if total == 0 {
+                    "No files queued yet"
+                } else {
+                    "Serial queue"
                 };
                 widgets::row_label_actions(
                     ui,
-                    RichText::new(detail).size(11.0).color(p.muted),
+                    RichText::new(action_caption).size(11.0).color(p.faint),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if snapshot.queue_running {
@@ -5865,10 +6089,36 @@ fn call_row_liquid(
     response.clicked()
 }
 
+fn format_percent_label(transferred: u64, total: u64, completed: bool) -> String {
+    let ratio = if total == 0 {
+        if completed { 1.0 } else { 0.0 }
+    } else {
+        (transferred as f64 / total as f64).clamp(0.0, 1.0)
+    };
+    let pct = (ratio * 100.0).clamp(0.0, 100.0);
+    if transferred > 0 && pct < 0.05 {
+        "<0.1%".into()
+    } else if (0.05..1.0).contains(&pct) {
+        format!("{pct:.1}%")
+    } else {
+        format!("{}%", pct.round() as i32)
+    }
+}
+
+fn transfer_bytes_summary(transferred: u64, total: u64, completed: bool) -> String {
+    let done = if completed {
+        total.max(transferred)
+    } else {
+        transferred.min(total.max(transferred))
+    };
+    format!("{} / {}", format_bytes(done), format_bytes(total))
+}
+
 enum RemoteFileAction {
     None,
     Download,
     Pause(u64),
+    Resume(u64),
     Reveal(PathBuf),
 }
 
@@ -5877,6 +6127,7 @@ fn remote_file_row(
     p: &Palette,
     file: &RemoteFileSummary,
     download: Option<&DownloadItem>,
+    saved_path: Option<&std::path::Path>,
 ) -> RemoteFileAction {
     let mut action = RemoteFileAction::None;
     let ctx = ui.ctx().clone();
@@ -5893,6 +6144,22 @@ fn remote_file_row(
     );
 
     let is_active = download.is_some_and(|d| d.status.is_active());
+    let is_waiting = download.is_some_and(|d| d.status == DownloadStatus::Waiting);
+    let resolved_saved = download
+        .filter(|d| d.status == DownloadStatus::Completed)
+        .map(|d| d.dest_path.as_path())
+        .or(saved_path);
+    let has_in_flight_or_paused = download.is_some_and(|d| {
+        matches!(
+            d.status,
+            DownloadStatus::Downloading
+                | DownloadStatus::Queued
+                | DownloadStatus::Waiting
+                | DownloadStatus::Paused
+                | DownloadStatus::Failed
+        )
+    });
+
     let fill = if is_active {
         motion::lerp_color(p.card, p.accent_soft, 0.22)
     } else {
@@ -5900,6 +6167,8 @@ fn remote_file_row(
     };
     let border = if is_active {
         motion::with_alpha(p.accent, 0.45)
+    } else if is_waiting {
+        motion::with_alpha(p.warning, 0.45)
     } else {
         motion::lerp_color(p.stroke, p.stroke_strong, hover_t * 0.6)
     };
@@ -5933,7 +6202,12 @@ fn remote_file_row(
                     1.6,
                 );
 
-                let text_w = (ui.available_width() - 150.0).max(140.0);
+                let reserved_w = if !has_in_flight_or_paused && resolved_saved.is_some() {
+                    245.0
+                } else {
+                    155.0
+                };
+                let text_w = (ui.available_width() - reserved_w).max(140.0);
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -5945,12 +6219,32 @@ fn remote_file_row(
                         )
                         .wrap(),
                     );
+                    let size_text = if let Some(dl) = download.filter(|d| {
+                        matches!(
+                            d.status,
+                            DownloadStatus::Downloading
+                                | DownloadStatus::Queued
+                                | DownloadStatus::Waiting
+                                | DownloadStatus::Paused
+                                | DownloadStatus::Failed
+                        ) && (d.downloaded > 0 || d.status == DownloadStatus::Downloading)
+                    }) {
+                        transfer_bytes_summary(dl.downloaded, dl.size.max(file.size), false)
+                    } else {
+                        format_bytes(file.size)
+                    };
                     let mut meta = format!(
                         "{} · {} · {}",
-                        format_bytes(file.size),
+                        size_text,
                         file.kind.label(),
                         format_date_short(file.date_unix),
                     );
+                    if let Some(dl) = download
+                        && dl.status.is_active()
+                        && dl.speed_bps > 1.0
+                    {
+                        meta.push_str(&format!(" · {}", format_speed(dl.speed_bps)));
+                    }
                     if !file.caption.is_empty() {
                         meta.push_str(&format!(" · {}", truncate(&file.caption, 42)));
                     }
@@ -5959,15 +6253,27 @@ fn remote_file_row(
                     );
 
                     if let Some(dl) = download
-                        && (dl.status == DownloadStatus::Downloading
-                            || dl.status == DownloadStatus::Queued)
+                        && (matches!(
+                            dl.status,
+                            DownloadStatus::Downloading
+                                | DownloadStatus::Queued
+                                | DownloadStatus::Waiting
+                        ) || (matches!(
+                            dl.status,
+                            DownloadStatus::Paused | DownloadStatus::Failed
+                        ) && dl.downloaded > 0))
                     {
+                        let bar_color = match dl.status {
+                            DownloadStatus::Waiting | DownloadStatus::Paused => p.warning,
+                            DownloadStatus::Failed => p.danger,
+                            _ => p.accent,
+                        };
                         widgets::progress_smooth(
                             ui,
                             p,
                             row_id.with("dl-prog"),
                             dl.progress(),
-                            p.accent,
+                            bar_color,
                             4.0,
                             dl.status == DownloadStatus::Downloading,
                         );
@@ -5980,29 +6286,73 @@ fn remote_file_row(
                         Some(dl)
                             if matches!(
                                 dl.status,
-                                DownloadStatus::Downloading | DownloadStatus::Queued
+                                DownloadStatus::Downloading
+                                    | DownloadStatus::Queued
+                                    | DownloadStatus::Waiting
                             ) =>
                         {
                             if widgets::icon_button_enabled(
                                 ui,
                                 p,
                                 Icon::Pause,
-                                "Cancel download",
+                                "Pause download",
                                 true,
-                                p.accent,
+                                if dl.status == DownloadStatus::Waiting {
+                                    p.warning
+                                } else {
+                                    p.accent
+                                },
                             )
                             .clicked()
                             {
                                 action = RemoteFileAction::Pause(dl.id);
                             }
-                            let pct = (dl.progress() * 100.0).round() as i32;
-                            ui.label(
-                                RichText::new(format!("{pct}%"))
-                                    .font(theme::tabular(11.5))
-                                    .color(p.accent),
-                            );
+                            let pct = format_percent_label(dl.downloaded, dl.size, false);
+                            let badge = if dl.status == DownloadStatus::Waiting {
+                                format!("Waiting · {pct}")
+                            } else {
+                                pct
+                            };
+                            ui.label(RichText::new(badge).font(theme::tabular(11.5)).color(
+                                if dl.status == DownloadStatus::Waiting {
+                                    p.warning
+                                } else {
+                                    p.accent
+                                },
+                            ));
                         }
-                        Some(dl) if dl.status == DownloadStatus::Completed => {
+                        Some(dl)
+                            if matches!(
+                                dl.status,
+                                DownloadStatus::Paused | DownloadStatus::Failed
+                            ) =>
+                        {
+                            let icon = if dl.status == DownloadStatus::Paused {
+                                Icon::Play
+                            } else {
+                                Icon::Retry
+                            };
+                            let tip = if dl.status == DownloadStatus::Paused {
+                                "Resume download"
+                            } else {
+                                "Retry download"
+                            };
+                            if widgets::icon_button_enabled(ui, p, icon, tip, true, p.warning)
+                                .clicked()
+                            {
+                                action = RemoteFileAction::Resume(dl.id);
+                            }
+                            if dl.downloaded > 0 {
+                                let pct = format_percent_label(dl.downloaded, dl.size, false);
+                                ui.label(
+                                    RichText::new(pct)
+                                        .font(theme::tabular(11.5))
+                                        .color(p.warning),
+                                );
+                            }
+                        }
+                        _ if resolved_saved.is_some() => {
+                            let path = resolved_saved.expect("checked above").to_path_buf();
                             if widgets::icon_button_enabled(
                                 ui,
                                 p,
@@ -6018,14 +6368,19 @@ fn remote_file_row(
                             if widgets::secondary_button(
                                 ui,
                                 p,
-                                "Show in Explorer",
+                                "Show in folder",
                                 Some(Icon::Folder),
                                 true,
                             )
                             .clicked()
                             {
-                                action = RemoteFileAction::Reveal(dl.dest_path.clone());
+                                action = RemoteFileAction::Reveal(path);
                             }
+                            ui.label(
+                                RichText::new("Downloaded")
+                                    .font(theme::semibold(10.5))
+                                    .color(p.success),
+                            );
                         }
                         _ => {
                             if widgets::secondary_button(
@@ -6093,7 +6448,7 @@ fn download_row(
     let status_color = match item.status {
         DownloadStatus::Queued => p.muted,
         DownloadStatus::Downloading => p.accent,
-        DownloadStatus::Paused => p.warning,
+        DownloadStatus::Paused | DownloadStatus::Waiting => p.warning,
         DownloadStatus::Completed => p.success,
         DownloadStatus::Failed => p.danger,
     };
@@ -6134,7 +6489,7 @@ fn download_row(
                     1.6,
                 );
 
-                let text_w = (ui.available_width() - 120.0).max(120.0);
+                let text_w = (ui.available_width() - 124.0).max(120.0);
                 ui.allocate_ui_with_layout(
                     vec2(text_w, 42.0),
                     Layout::top_down(Align::LEFT),
@@ -6158,8 +6513,15 @@ fn download_row(
                                     .color(status_color),
                             );
                             ui.label(RichText::new("·").size(10.5).color(p.faint));
-                            let mut details =
-                                format!("{} · {}", format_bytes(item.size), item.kind.label());
+                            let mut details = format!(
+                                "{} · {}",
+                                transfer_bytes_summary(
+                                    item.downloaded,
+                                    item.size,
+                                    item.status == DownloadStatus::Completed
+                                ),
+                                item.kind.label()
+                            );
                             if item.status.is_active() {
                                 if item.speed_bps > 1.0 {
                                     details
@@ -6168,6 +6530,10 @@ fn download_row(
                                 if let Some(eta) = item.eta_seconds() {
                                     details.push_str(&format!(" · {}", format_eta(eta)));
                                 }
+                            } else if item.status == DownloadStatus::Waiting {
+                                details.push_str(" · auto-resume armed");
+                            } else if item.status == DownloadStatus::Paused && item.downloaded > 0 {
+                                details.push_str(" · progress saved");
                             } else if item.status == DownloadStatus::Completed {
                                 details.push_str(" · saved to disk");
                             }
@@ -6189,8 +6555,13 @@ fn download_row(
                 );
 
                 let secondary_tint = motion::lerp_color(p.faint, p.muted, hover_t);
+                let pct_text = format_percent_label(
+                    item.downloaded,
+                    item.size,
+                    item.status == DownloadStatus::Completed,
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if widgets::icon_button_enabled(
                         ui,
                         p,
@@ -6209,7 +6580,7 @@ fn download_row(
                                 ui,
                                 p,
                                 Icon::Folder,
-                                "Show in Explorer",
+                                "Show in folder",
                                 true,
                                 p.accent,
                             )
@@ -6218,14 +6589,20 @@ fn download_row(
                                 action = Some(DownloadRowAction::Reveal);
                             }
                         }
-                        DownloadStatus::Downloading | DownloadStatus::Queued => {
+                        DownloadStatus::Downloading
+                        | DownloadStatus::Queued
+                        | DownloadStatus::Waiting => {
                             if widgets::icon_button_enabled(
                                 ui,
                                 p,
                                 Icon::Pause,
-                                "Cancel download",
+                                "Pause download",
                                 true,
-                                p.accent,
+                                if item.status == DownloadStatus::Waiting {
+                                    p.warning
+                                } else {
+                                    p.accent
+                                },
                             )
                             .clicked()
                             {
@@ -6233,20 +6610,28 @@ fn download_row(
                             }
                         }
                         DownloadStatus::Paused | DownloadStatus::Failed => {
-                            if widgets::icon_button_enabled(
-                                ui,
-                                p,
-                                Icon::Retry,
-                                "Retry download",
-                                true,
-                                p.warning,
-                            )
-                            .clicked()
+                            let icon = if item.status == DownloadStatus::Paused {
+                                Icon::Play
+                            } else {
+                                Icon::Retry
+                            };
+                            let tip = if item.status == DownloadStatus::Paused {
+                                "Resume download"
+                            } else {
+                                "Retry download"
+                            };
+                            if widgets::icon_button_enabled(ui, p, icon, tip, true, p.warning)
+                                .clicked()
                             {
                                 action = Some(DownloadRowAction::Resume);
                             }
                         }
                     }
+                    ui.label(
+                        RichText::new(pct_text)
+                            .font(theme::tabular(11.5))
+                            .color(status_color),
+                    );
                 });
             });
             if let Some(error) = &item.error {
@@ -6356,7 +6741,11 @@ fn queue_row(
                 }
                 icon_response.on_hover_text("Show in Explorer");
 
-                let text_width = (ui.available_width() - 154.0).max(120.0);
+                let reserved_w = match item.status {
+                    ItemStatus::Pending | ItemStatus::RateLimited => 182.0,
+                    _ => 136.0,
+                };
+                let text_width = (ui.available_width() - reserved_w).max(120.0);
                 ui.allocate_ui_with_layout(
                     vec2(text_width, 42.0),
                     Layout::top_down(Align::LEFT),
@@ -6381,8 +6770,15 @@ fn queue_row(
                                     .color(status_color),
                             );
                             ui.label(RichText::new("·").size(10.5).color(p.faint));
-                            let mut details =
-                                format!("{} · {}", format_bytes(item.size), item.kind.label());
+                            let mut details = format!(
+                                "{} · {}",
+                                transfer_bytes_summary(
+                                    item.uploaded,
+                                    item.size,
+                                    item.status == ItemStatus::Completed,
+                                ),
+                                item.kind.label(),
+                            );
                             if item.status.is_active() {
                                 if item.speed_bps > 1.0 {
                                     details
@@ -6395,6 +6791,8 @@ fn queue_row(
                                 details.push_str(" · resumes automatically");
                             } else if item.status == ItemStatus::Waiting {
                                 details.push_str(" · auto-resume armed");
+                            } else if item.status == ItemStatus::Paused && item.uploaded > 0 {
+                                details.push_str(" · resume saved");
                             } else if item.status == ItemStatus::Completed {
                                 details.push_str(" · delivered");
                             }
@@ -6416,6 +6814,12 @@ fn queue_row(
                 );
 
                 let secondary_tint = motion::lerp_color(p.faint, p.muted, hover_t);
+                let pct_text = format_percent_label(
+                    item.uploaded,
+                    item.size,
+                    item.status == ItemStatus::Completed,
+                );
+                let pct_color = status_color(item.status, p);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if widgets::icon_button_enabled(
@@ -6547,6 +6951,12 @@ fn queue_row(
                             }
                         }
                     }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(pct_text)
+                            .font(theme::tabular(11.5))
+                            .color(pct_color),
+                    );
                 });
             });
             if let Some(error) = &item.error {
@@ -6900,5 +7310,26 @@ mod tests {
         );
         assert!(sidebar_open);
         assert!(inspector_open);
+    }
+
+    #[test]
+    fn progress_labels_format_bytes_and_percentages() {
+        assert_eq!(format_percent_label(0, 0, false), "0%");
+        assert_eq!(format_percent_label(0, 0, true), "100%");
+        assert_eq!(format_percent_label(1, 1024 * 1024, false), "<0.1%");
+        assert_eq!(format_percent_label(5 * 1024, 1024 * 1024, false), "0.5%");
+        assert_eq!(format_percent_label(256 * 1024, 1024 * 1024, false), "25%");
+        assert_eq!(
+            format_percent_label(2 * 1024 * 1024, 1024 * 1024, false),
+            "100%"
+        );
+        assert_eq!(
+            transfer_bytes_summary(512 * 1024, 1024 * 1024, false),
+            "512.00 KB / 1.00 MB"
+        );
+        assert_eq!(
+            transfer_bytes_summary(512 * 1024, 1024 * 1024, true),
+            "1.00 MB / 1.00 MB"
+        );
     }
 }

@@ -10,6 +10,7 @@ license.workspace = true
 uploader-media.workspace = true
 grammers-client.workspace = true
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+md5 = "0.8"
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true

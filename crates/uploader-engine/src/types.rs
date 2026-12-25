@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -295,11 +297,13 @@ pub struct RemoteFileSummary {
 }
 
 /// Lifecycle of a queued or active download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadStatus {
     Queued,
     Downloading,
     Paused,
+    /// Paused automatically because the internet connection dropped.
+    Waiting,
     Completed,
     Failed,
 }
@@ -310,6 +314,7 @@ impl DownloadStatus {
             Self::Queued => "Queued",
             Self::Downloading => "Downloading",
             Self::Paused => "Paused",
+            Self::Waiting => "Waiting",
             Self::Completed => "Saved",
             Self::Failed => "Failed",
         }
@@ -332,6 +337,7 @@ pub struct DownloadItem {
     pub message_id: i32,
     pub file_name: String,
     pub dest_path: PathBuf,
+    pub part_path: Option<PathBuf>,
     pub size: u64,
     pub kind: MediaKind,
     pub status: DownloadStatus,
@@ -402,6 +408,105 @@ impl ItemStatus {
     }
 }
 
+/// Persisted chunk checkpoint for resumable Telegram uploads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadResumeState {
+    pub file_id: i64,
+    pub part_size: u32,
+    pub total_parts: i32,
+    pub completed_bitmap: Vec<u64>,
+    pub is_big: bool,
+    pub md5_hex: Option<String>,
+    pub started_at: u64,
+}
+
+impl UploadResumeState {
+    /// Conservative age limit (< Telegram's ~24h temp-part cache lifetime).
+    pub const MAX_AGE_SECS: u64 = 20 * 60 * 60;
+
+    pub fn new(
+        file_id: i64,
+        part_size: u32,
+        total_parts: i32,
+        is_big: bool,
+        md5_hex: Option<String>,
+        started_at: u64,
+    ) -> Self {
+        let words = (total_parts.max(0) as usize).div_ceil(64);
+        Self {
+            file_id,
+            part_size,
+            total_parts,
+            completed_bitmap: vec![0; words],
+            is_big,
+            md5_hex,
+            started_at,
+        }
+    }
+
+    pub fn is_valid_for(&self, file_size: u64, part_size: u32, now: u64) -> bool {
+        if self.file_id == 0 || self.part_size != part_size || self.total_parts <= 0 {
+            return false;
+        }
+        let expected_parts = file_size.div_ceil(u64::from(part_size));
+        if expected_parts != self.total_parts as u64 {
+            return false;
+        }
+        let expected_words = (self.total_parts as usize).div_ceil(64);
+        if self.completed_bitmap.len() != expected_words {
+            return false;
+        }
+        if !self.is_big && self.md5_hex.as_ref().is_none_or(|h| h.len() != 32) {
+            return false;
+        }
+        now.saturating_sub(self.started_at) < Self::MAX_AGE_SECS
+    }
+
+    pub fn is_part_done(&self, part: i32) -> bool {
+        if part < 0 || part >= self.total_parts {
+            return false;
+        }
+        let idx = part as usize;
+        let word = idx / 64;
+        let bit = idx % 64;
+        self.completed_bitmap
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << bit)) != 0)
+    }
+
+    pub fn mark_part_done(&mut self, part: i32) {
+        if part < 0 || part >= self.total_parts {
+            return;
+        }
+        let idx = part as usize;
+        let word = idx / 64;
+        let bit = idx % 64;
+        if let Some(slot) = self.completed_bitmap.get_mut(word) {
+            *slot |= 1u64 << bit;
+        }
+    }
+
+    pub fn part_byte_len(&self, part: i32, file_size: u64) -> u64 {
+        if part < 0 || part >= self.total_parts || file_size == 0 {
+            return 0;
+        }
+        let p = part as u64;
+        let ps = u64::from(self.part_size);
+        let offset = p.saturating_mul(ps);
+        file_size.saturating_sub(offset).min(ps)
+    }
+
+    pub fn uploaded_bytes(&self, file_size: u64) -> u64 {
+        let mut total = 0u64;
+        for part in 0..self.total_parts {
+            if self.is_part_done(part) {
+                total = total.saturating_add(self.part_byte_len(part, file_size));
+            }
+        }
+        total.min(file_size)
+    }
+}
+
 /// A single file waiting to be uploaded.
 #[derive(Debug, Clone)]
 pub struct UploadItem {
@@ -420,6 +525,7 @@ pub struct UploadItem {
     pub error: Option<String>,
     pub retry_at: Option<u64>,
     pub message_id: Option<i32>,
+    pub resume: Option<UploadResumeState>,
 }
 
 impl UploadItem {
@@ -439,6 +545,40 @@ impl UploadItem {
             Some(self.remaining_bytes() as f64 / self.speed_bps)
         } else {
             None
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn qa_preview(
+        id: u64,
+        file_name: impl Into<String>,
+        path: PathBuf,
+        size: u64,
+        mime: impl Into<String>,
+        kind: MediaKind,
+        status: ItemStatus,
+        uploaded: u64,
+        speed_bps: f64,
+    ) -> Self {
+        Self {
+            id,
+            path,
+            canonical_path: None,
+            file_name: file_name.into(),
+            size,
+            mime: mime.into(),
+            kind,
+            mode: UploadMode::Document,
+            caption: String::new(),
+            status,
+            uploaded,
+            speed_bps,
+            error: None,
+            retry_at: None,
+            message_id: None,
+            resume: None,
         }
     }
 }
@@ -509,6 +649,8 @@ pub struct EngineSnapshot {
     pub global_files_error: Option<String>,
     pub downloads: Vec<DownloadItem>,
     pub download_dir: PathBuf,
+    /// Verified on-disk paths for files already saved (`(chat_id, message_id) -> path`).
+    pub saved_files: Arc<HashMap<(i64, i32), PathBuf>>,
     pub queue: Vec<UploadItem>,
     pub settings: UploadSettings,
     pub queue_running: bool,
@@ -570,6 +712,7 @@ impl Default for EngineSnapshot {
             global_files_error: None,
             downloads: Vec::new(),
             download_dir: default_download_dir(),
+            saved_files: Arc::new(HashMap::new()),
             queue: Vec::new(),
             settings: UploadSettings::default(),
             queue_running: false,
@@ -668,7 +811,13 @@ impl EngineSnapshot {
     pub fn active_download_count(&self) -> usize {
         self.downloads
             .iter()
-            .filter(|item| item.status.is_active() || item.status == DownloadStatus::Queued)
+            .filter(|item| {
+                item.status.is_active()
+                    || matches!(
+                        item.status,
+                        DownloadStatus::Queued | DownloadStatus::Waiting
+                    )
+            })
             .count()
     }
 
@@ -677,6 +826,17 @@ impl EngineSnapshot {
             .iter()
             .filter(|item| item.status == DownloadStatus::Completed)
             .count()
+    }
+
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.downloads
+            .iter()
+            .map(|d| d.downloaded.min(d.size))
+            .sum()
+    }
+
+    pub fn download_total_bytes(&self) -> u64 {
+        self.downloads.iter().map(|d| d.size).sum()
     }
 
     pub fn download_speed(&self) -> f64 {
@@ -688,15 +848,11 @@ impl EngineSnapshot {
     }
 
     pub fn overall_download_progress(&self) -> f32 {
-        let total: u64 = self.downloads.iter().map(|d| d.size).sum();
+        let total = self.download_total_bytes();
         if total == 0 {
             return 0.0;
         }
-        let done: u64 = self
-            .downloads
-            .iter()
-            .map(|d| d.downloaded.min(d.size))
-            .sum();
+        let done = self.downloaded_bytes();
         (done as f64 / total as f64).clamp(0.0, 1.0) as f32
     }
 }

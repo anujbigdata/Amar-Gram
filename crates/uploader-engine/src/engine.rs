@@ -16,18 +16,21 @@ use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::tl;
 use grammers_client::{Client, SenderPool, SignInError};
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uploader_media::MediaKind;
 
 use crate::Notifier;
-use crate::config::{ApiConfig, AppPaths, write_json_atomic};
-use crate::download::{DownloadController, sanitize_download_filename};
+use crate::config::{ApiConfig, AppPaths};
+use crate::download::{
+    DownloadController, aligned_resume_position, deterministic_part_path,
+    sanitize_download_filename,
+};
 use crate::natural;
-use crate::path_safety::{
-    clean_display_text, ensure_existing_no_reparse_path, is_safe_local_path,
-    is_unsafe_invisible_or_bidi,
+use crate::path_safety::{clean_display_text, is_safe_local_path, is_unsafe_invisible_or_bidi};
+use crate::persist::{
+    MAX_DOWNLOAD_ITEMS, PersistHandles, is_valid_regular_file, load_downloads,
+    load_queue as load_persisted_queue, reconcile_saved_files_blocking, save_downloads, save_queue,
 };
 use crate::session::FileSession;
 use crate::types::{
@@ -42,7 +45,6 @@ const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_CAPTION_CHARS: usize = 1024;
 const MAX_QUEUE_ITEMS: usize = 5000;
 const MAX_CHAT_FILES: usize = 500;
-const MAX_DOWNLOAD_ITEMS: usize = 1000;
 const MAX_DIALOGS: usize = 5000;
 const MAX_SCANNED_DIALOGS: usize = 20_000;
 const MAX_WALK_ENTRIES: usize = 50_000;
@@ -117,6 +119,8 @@ struct Engine {
     /// Account that owns the persisted upload queue. It can differ from
     /// `last_account_id` after a restart with a different session.
     queue_account: Option<i64>,
+    downloads_account: Option<i64>,
+    persist: PersistHandles,
     account_switched: bool,
     peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
     contact_peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
@@ -139,15 +143,24 @@ struct Engine {
 
 impl Engine {
     fn start(paths: AppPaths) -> EngineHandle {
+        let persist = PersistHandles::new(paths.clone());
         let (config, config_corrupt) = paths.load_config_checked();
         let (queue, next_id, queue_account, queue_corrupt) = load_queue(&paths);
+        let loaded_downloads = load_downloads(&paths);
+        *persist.account_owner.lock() = queue_account.or(loaded_downloads.account_id);
+        *persist.saved_catalog.lock() = loaded_downloads.catalog.clone();
         let total_bytes = queue.iter().map(|item| item.size).sum();
+        let uploaded_bytes = queue.iter().map(|item| item.uploaded.min(item.size)).sum();
 
         let mut snapshot = EngineSnapshot {
             api_id: config.api_id,
             api_hash_set: config.is_complete(),
+            downloads: loaded_downloads.items,
+            download_dir: loaded_downloads.download_dir,
+            saved_files: Arc::new(loaded_downloads.catalog),
             queue,
             total_bytes,
+            uploaded_bytes,
             ..EngineSnapshot::default()
         };
         if config_corrupt {
@@ -158,6 +171,10 @@ impl Engine {
         } else if queue_corrupt {
             snapshot.last_error =
                 Some("Saved upload queue could not be verified and was cleared for safety.".into());
+        } else if loaded_downloads.corrupt {
+            snapshot.last_error = Some(
+                "Saved download history could not be verified and was cleared for safety.".into(),
+            );
         }
         if !config.is_complete() {
             snapshot.auth = AuthState::NeedsCredentials;
@@ -194,8 +211,10 @@ impl Engine {
             Arc::clone(&wake),
             Arc::clone(&download_wake),
             Arc::clone(&cancel_tokens),
+            Arc::clone(&download_cancel_tokens),
             Arc::clone(&target_slot),
             Arc::clone(&session_slot),
+            persist.clone(),
             internal_tx.clone(),
         ));
 
@@ -208,6 +227,7 @@ impl Engine {
                 cancel_tokens: Arc::clone(&cancel_tokens),
                 progress: Arc::clone(&progress),
                 wake: Arc::clone(&wake),
+                persist: persist.clone(),
             }
             .run(),
         );
@@ -222,6 +242,7 @@ impl Engine {
                 cancel_tokens: Arc::clone(&download_cancel_tokens),
                 progress: Arc::clone(&download_progress),
                 wake: Arc::clone(&download_wake),
+                persist: persist.clone(),
             }
             .run(),
         );
@@ -244,6 +265,8 @@ impl Engine {
             self_peer: None,
             last_account_id: None,
             queue_account,
+            downloads_account: loaded_downloads.account_id,
+            persist,
             account_switched: false,
             peer_refs,
             contact_peer_refs,
@@ -251,7 +274,7 @@ impl Engine {
             login_token: None,
             password_token: None,
             next_id,
-            next_download_id: 1,
+            next_download_id: loaded_downloads.next_id,
             chat_files_cursor: Arc::new(Mutex::new(ChatFilesCursor::default())),
             chat_files_request_id: Arc::new(AtomicU64::new(0)),
             global_search_request_id: Arc::new(AtomicU64::new(0)),
@@ -294,6 +317,7 @@ impl Engine {
                 }
             }
         }
+        self.persist();
         if let Some(session) = &self.session {
             let _ = session.force_save();
         }
@@ -317,6 +341,7 @@ impl Engine {
                     self.bootstrap().await;
                 } else {
                     let mut cancel_ids = Vec::new();
+                    let mut dl_cancel_ids = Vec::new();
                     let is_online = {
                         let mut state = self.state.write();
                         state.connection = if state.network_online {
@@ -335,10 +360,18 @@ impl Engine {
                                 if item.status.is_active() {
                                     item.status = ItemStatus::Waiting;
                                     item.speed_bps = 0.0;
-                                    item.uploaded = 0;
                                     item.error =
                                         Some("Waiting for Telegram connection to recover".into());
                                     cancel_ids.push(item.id);
+                                }
+                            }
+                            for item in &mut state.downloads {
+                                if item.status == DownloadStatus::Downloading {
+                                    item.status = DownloadStatus::Waiting;
+                                    item.speed_bps = 0.0;
+                                    item.error =
+                                        Some("Waiting for Telegram connection to recover".into());
+                                    dl_cancel_ids.push(item.id);
                                 }
                             }
                         }
@@ -349,6 +382,12 @@ impl Engine {
                             token.cancel();
                         }
                     }
+                    for id in dl_cancel_ids {
+                        if let Some(token) = self.download_cancel_tokens.lock().get(&id) {
+                            token.cancel();
+                        }
+                    }
+                    self.persist();
                     self.notify();
                     // If we are already online but rate-limited by the 5s cooldown,
                     // schedule a delayed reconnect so we never stall waiting for a network flap.
@@ -609,14 +648,30 @@ impl Engine {
 
     async fn adopt_user(&mut self, user: &User) {
         let account = account_from_user(user);
-        // The queue survives restarts. Its owner is persisted separately from
-        // the session, so a session that now belongs to another Telegram account
-        // must not inherit files queued by the previous account.
+        let prev_account_id = self.last_account_id;
+        // The queue and download history survive restarts. Their owner is persisted
+        // separately from the session, so a session that now belongs to another
+        // Telegram account must not inherit transfers queued by the previous account.
         let clear_previous =
-            should_clear_previous_account(self.last_account_id, self.queue_account, account.id);
-        let queue_was_unowned = self.queue_account.is_none();
+            should_clear_previous_account(prev_account_id, self.queue_account, account.id)
+                || should_clear_previous_account(
+                    prev_account_id,
+                    self.downloads_account,
+                    account.id,
+                );
+        let same_account_reconnect = !clear_previous
+            && prev_account_id == Some(account.id)
+            && self
+                .state
+                .read()
+                .account
+                .as_ref()
+                .is_some_and(|existing| existing.id == account.id);
+        let owner_was_unrecorded = self.queue_account.is_none() || self.downloads_account.is_none();
         self.last_account_id = Some(account.id);
         self.queue_account = Some(account.id);
+        self.downloads_account = Some(account.id);
+        *self.persist.account_owner.lock() = Some(account.id);
         self.account_switched = clear_previous;
 
         let self_peer = user.to_ref().await.ok().flatten();
@@ -624,59 +679,70 @@ impl Engine {
 
         // Authentication may have changed hands (remote sign-out followed by a
         // different login). Never keep a destination, cached peer or queued
-        // files from the previous account.
-        self.target_slot.lock().take();
-        self.peer_refs.lock().clear();
-        self.contact_peer_refs.lock().clear();
-        self.call_peer_refs.lock().clear();
-        *self.chat_files_cursor.lock() = ChatFilesCursor::default();
-        self.chat_files_request_id.fetch_add(1, Ordering::Relaxed);
-        self.global_search_request_id
-            .fetch_add(1, Ordering::Relaxed);
+        // files from a previous or unknown account; keep them only when
+        // reconnecting the same active in-process account.
+        if !same_account_reconnect {
+            self.target_slot.lock().take();
+            self.peer_refs.lock().clear();
+            self.contact_peer_refs.lock().clear();
+            self.call_peer_refs.lock().clear();
+            *self.chat_files_cursor.lock() = ChatFilesCursor::default();
+            self.chat_files_request_id.fetch_add(1, Ordering::Relaxed);
+            self.global_search_request_id
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut persist_owner = false;
         {
             let mut state = self.state.write();
             state.account = Some(account);
-            state.chats.clear();
-            state.folders.clear();
-            state.contacts.clear();
-            state.contacts_loading = false;
-            state.contacts_error = None;
-            state.calls.clear();
-            state.calls_loading = false;
-            state.calls_error = None;
-            state.chats_loading = false;
-            state.chats_error = None;
-            state.selected_chat = None;
-            state.selected_topic = None;
-            state.topics.clear();
-            state.chat_files.clear();
-            state.chat_files_chat = None;
-            state.chat_files_topic = None;
-            state.chat_files_loading = false;
-            state.chat_files_has_more = false;
-            state.chat_files_error = None;
-            state.created_chat_id = None;
-            state.creating_chat = false;
-            state.create_chat_done = false;
-            state.create_chat_error = None;
+            if !same_account_reconnect {
+                state.chats.clear();
+                state.folders.clear();
+                state.contacts.clear();
+                state.contacts_loading = false;
+                state.contacts_error = None;
+                state.calls.clear();
+                state.calls_loading = false;
+                state.calls_error = None;
+                state.chats_loading = false;
+                state.chats_error = None;
+                state.selected_chat = None;
+                state.selected_topic = None;
+                state.topics.clear();
+                state.chat_files.clear();
+                state.chat_files_chat = None;
+                state.chat_files_topic = None;
+                state.chat_files_loading = false;
+                state.chat_files_has_more = false;
+                state.chat_files_error = None;
+                state.created_chat_id = None;
+                state.creating_chat = false;
+                state.create_chat_done = false;
+                state.create_chat_error = None;
+            }
             if clear_previous {
                 state.queue.clear();
                 state.downloads.clear();
+                state.saved_files = Arc::new(HashMap::new());
                 state.total_bytes = 0;
                 state.uploaded_bytes = 0;
                 state.aggregate_speed = 0.0;
                 state.queue_running = false;
                 state.auto_paused = false;
                 state.auto_pause_reason = None;
-            } else if queue_was_unowned && !state.queue.is_empty() {
-                // Upgrade an older queue file by recording its owner on first
+            } else if owner_was_unrecorded
+                && (!state.queue.is_empty()
+                    || !state.downloads.is_empty()
+                    || !state.saved_files.is_empty())
+            {
+                // Upgrade an older persisted file by recording its owner on first
                 // successful sign-in, before it can outlive this session.
                 persist_owner = true;
             }
         }
-        self.remote_media.lock().clear();
         if clear_previous {
+            self.persist.saved_catalog.lock().clear();
+            self.remote_media.lock().clear();
             let mut tokens = self.cancel_tokens.lock();
             for token in tokens.values() {
                 token.cancel();
@@ -689,6 +755,8 @@ impl Engine {
             }
             dl_tokens.clear();
             self.download_progress.lock().clear();
+        } else if !same_account_reconnect {
+            self.remote_media.lock().clear();
         }
         if clear_previous || persist_owner {
             self.persist();
@@ -698,7 +766,7 @@ impl Engine {
     fn signed_in(&mut self) {
         let account_switched = self.account_switched;
         self.account_switched = false;
-        {
+        let (resume_uploads, resume_downloads) = {
             let mut state = self.state.write();
             state.auth = AuthState::Authenticated;
             state.connection = "Online".into();
@@ -712,11 +780,54 @@ impl Engine {
                 },
                 false,
             );
-        }
+            let mut wake_uploads = false;
+            if !account_switched && state.auto_paused {
+                for item in &mut state.queue {
+                    if item.status == ItemStatus::Waiting {
+                        item.status = ItemStatus::Pending;
+                        item.speed_bps = 0.0;
+                        item.error = None;
+                        item.retry_at = None;
+                    }
+                }
+                state.auto_paused = false;
+                state.auto_pause_reason = None;
+                let has_work = state.queue.iter().any(|item| {
+                    matches!(item.status, ItemStatus::Pending | ItemStatus::RateLimited)
+                });
+                if has_work && self.target_slot.lock().is_some() {
+                    state.queue_running = true;
+                    wake_uploads = true;
+                }
+            }
+            let mut wake_downloads = false;
+            if !account_switched {
+                for dl in &mut state.downloads {
+                    if dl.status == DownloadStatus::Waiting {
+                        dl.status = DownloadStatus::Queued;
+                        dl.speed_bps = 0.0;
+                        dl.error = None;
+                        wake_downloads = true;
+                    }
+                }
+                wake_downloads |= state
+                    .downloads
+                    .iter()
+                    .any(|dl| dl.status == DownloadStatus::Queued);
+            }
+            (wake_uploads, wake_downloads)
+        };
         self.notify();
         self.spawn_dialog_refresh();
         self.spawn_contacts_refresh();
         self.spawn_calls_refresh();
+        self.spawn_reconcile_saved_files();
+        if resume_uploads {
+            self.wake.notify_one();
+        }
+        if resume_downloads {
+            self.download_wake.notify_one();
+        }
         if let Some(session) = &self.session {
             let _ = session.force_save();
         }
@@ -742,6 +853,7 @@ impl Engine {
         let contact_peer_refs = Arc::clone(&self.contact_peer_refs);
         let call_peer_refs = Arc::clone(&self.call_peer_refs);
         let target_slot = Arc::clone(&self.target_slot);
+        let download_wake = Arc::clone(&self.download_wake);
         let self_peer = self.self_peer;
         tokio::spawn(async move {
             {
@@ -777,6 +889,7 @@ impl Engine {
                     }
                 }
             }
+            download_wake.notify_one();
             notifier.notify();
         });
     }
@@ -799,6 +912,7 @@ impl Engine {
         let notifier = Arc::clone(&self.notifier);
         let peer_refs = Arc::clone(&self.peer_refs);
         let contact_peer_refs = Arc::clone(&self.contact_peer_refs);
+        let download_wake = Arc::clone(&self.download_wake);
         tokio::spawn(async move {
             {
                 let mut state = state.write();
@@ -831,6 +945,7 @@ impl Engine {
                     }
                 }
             }
+            download_wake.notify_one();
             notifier.notify();
         });
     }
@@ -853,6 +968,7 @@ impl Engine {
         let notifier = Arc::clone(&self.notifier);
         let peer_refs = Arc::clone(&self.peer_refs);
         let call_peer_refs = Arc::clone(&self.call_peer_refs);
+        let download_wake = Arc::clone(&self.download_wake);
         tokio::spawn(async move {
             {
                 let mut state = state.write();
@@ -886,6 +1002,7 @@ impl Engine {
                     }
                 }
             }
+            download_wake.notify_one();
             notifier.notify();
         });
     }
@@ -1382,6 +1499,9 @@ impl Engine {
         self.self_peer = None;
         self.last_account_id = None;
         self.queue_account = None;
+        self.downloads_account = None;
+        *self.persist.account_owner.lock() = None;
+        self.persist.saved_catalog.lock().clear();
         self.account_switched = false;
         self.cancel_tokens.lock().clear();
         self.progress.lock().clear();
@@ -1432,6 +1552,7 @@ impl Engine {
             state.global_files_loading = false;
             state.global_files_error = None;
             state.downloads.clear();
+            state.saved_files = Arc::new(HashMap::new());
             state.queue.clear();
             state.total_bytes = 0;
             state.uploaded_bytes = 0;
@@ -1651,6 +1772,7 @@ impl Engine {
         let remote_media = Arc::clone(&self.remote_media);
         let cursor_ref = Arc::clone(&self.chat_files_cursor);
         let latest_req = Arc::clone(&self.chat_files_request_id);
+        let persist = self.persist.clone();
 
         tokio::spawn(async move {
             let result = fetch_chat_files(
@@ -1670,6 +1792,7 @@ impl Engine {
                 return;
             }
 
+            let mut should_reconcile = false;
             match result {
                 Ok((items, media_pairs, next_offsets, next_exhausted, has_more)) => {
                     {
@@ -1712,6 +1835,7 @@ impl Engine {
                     guard.chat_files_loading = false;
                     guard.chat_files_has_more = has_more && guard.chat_files.len() < MAX_CHAT_FILES;
                     guard.chat_files_error = None;
+                    should_reconcile = true;
                 }
                 Err(err) => {
                     let mut guard = state.write();
@@ -1725,6 +1849,9 @@ impl Engine {
                 }
             }
             notifier.notify();
+            if should_reconcile {
+                reconcile_saved_files_async(&state, &notifier, &persist).await;
+            }
         });
     }
 
@@ -1780,28 +1907,43 @@ impl Engine {
         let state = Arc::clone(&self.state);
         let notifier = Arc::clone(&self.notifier);
         let latest_req = Arc::clone(&self.global_search_request_id);
+        let persist = self.persist.clone();
         tokio::spawn(async move {
             let result = fetch_global_files(&client, &query, filter, &titles).await;
             if latest_req.load(Ordering::Relaxed) != request_id {
                 return;
             }
-            let mut guard = state.write();
-            if guard.global_files_query != query {
-                return;
-            }
-            match result {
-                Ok(items) => {
-                    guard.global_files = items;
-                    guard.global_files_error = None;
+            let ok = result.is_ok();
+            {
+                let mut guard = state.write();
+                if guard.global_files_query != query {
+                    return;
                 }
-                Err(err) => {
-                    guard.global_files.clear();
-                    guard.global_files_error = Some(err);
+                match result {
+                    Ok(items) => {
+                        guard.global_files = items;
+                        guard.global_files_error = None;
+                    }
+                    Err(err) => {
+                        guard.global_files.clear();
+                        guard.global_files_error = Some(err);
+                    }
                 }
+                guard.global_files_loading = false;
             }
-            guard.global_files_loading = false;
-            drop(guard);
             notifier.notify();
+            if ok {
+                reconcile_saved_files_async(&state, &notifier, &persist).await;
+            }
+        });
+    }
+
+    fn spawn_reconcile_saved_files(&self) {
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        let persist = self.persist.clone();
+        tokio::spawn(async move {
+            reconcile_saved_files_async(&state, &notifier, &persist).await;
         });
     }
 
@@ -1817,14 +1959,15 @@ impl Engine {
             self.set_error("That chat is not available yet");
             return;
         }
-        let remote = {
+        let (remote, dir) = {
             let state = self.state.read();
-            state
+            let remote = state
                 .chat_files
                 .iter()
                 .chain(state.global_files.iter())
                 .find(|f| f.chat_id == chat_id && f.message_id == message_id)
-                .cloned()
+                .cloned();
+            (remote, state.download_dir.clone())
         };
         let Some(remote) = remote else {
             self.set_error(
@@ -1833,10 +1976,72 @@ impl Engine {
             return;
         };
 
-        let mut added = false;
+        let safe_name = sanitize_download_filename(
+            &remote.file_name,
+            remote.message_id,
+            ext_for_mime(&remote.mime),
+        );
+        let dest_path = dir.join(&safe_name);
+        let part_path = deterministic_part_path(&dir, chat_id, message_id);
+        let resumed_bytes = is_valid_regular_file(&part_path)
+            .map(|len| aligned_resume_position(len, remote.size).0)
+            .unwrap_or(0);
+
+        let mut changed = false;
+        let mut wake_needed = false;
         {
             let mut state = self.state.write();
-            if state.downloads.len() >= MAX_DOWNLOAD_ITEMS {
+            let network_online = state.network_online;
+            if let Some(existing) = state.downloads.iter_mut().find(|d| {
+                d.chat_id == chat_id
+                    && d.message_id == message_id
+                    && matches!(
+                        d.status,
+                        DownloadStatus::Queued
+                            | DownloadStatus::Downloading
+                            | DownloadStatus::Waiting
+                            | DownloadStatus::Paused
+                            | DownloadStatus::Failed
+                    )
+            }) {
+                match existing.status {
+                    DownloadStatus::Queued | DownloadStatus::Downloading => {
+                        state.set_notice(format!("{} is already queued", remote.file_name), false);
+                    }
+                    DownloadStatus::Waiting => {
+                        if network_online {
+                            existing.status = DownloadStatus::Queued;
+                            existing.speed_bps = 0.0;
+                            existing.error = None;
+                            existing.downloaded = existing.downloaded.max(resumed_bytes);
+                            if existing.part_path.is_none() {
+                                existing.part_path = Some(part_path);
+                            }
+                            state.set_notice(format!("Resuming {}", remote.file_name), false);
+                            changed = true;
+                            wake_needed = true;
+                        } else {
+                            state.set_notice(
+                                format!("{} is waiting for internet to return", remote.file_name),
+                                false,
+                            );
+                        }
+                    }
+                    DownloadStatus::Paused | DownloadStatus::Failed => {
+                        existing.status = DownloadStatus::Queued;
+                        existing.speed_bps = 0.0;
+                        existing.error = None;
+                        existing.downloaded = existing.downloaded.max(resumed_bytes);
+                        if existing.part_path.is_none() {
+                            existing.part_path = Some(part_path);
+                        }
+                        state.set_notice(format!("Resuming {}", remote.file_name), false);
+                        changed = true;
+                        wake_needed = true;
+                    }
+                    DownloadStatus::Completed => {}
+                }
+            } else if state.downloads.len() >= MAX_DOWNLOAD_ITEMS {
                 state.set_notice(
                     "Download list is full. Clear finished downloads first.",
                     true,
@@ -1844,44 +2049,32 @@ impl Engine {
                 drop(state);
                 self.notify();
                 return;
-            }
-            let already_active = state.downloads.iter().any(|d| {
-                d.chat_id == chat_id
-                    && d.message_id == message_id
-                    && matches!(
-                        d.status,
-                        DownloadStatus::Queued | DownloadStatus::Downloading
-                    )
-            });
-            if already_active {
-                state.set_notice(format!("{} is already queued", remote.file_name), false);
             } else {
                 let id = self.next_download_id;
                 self.next_download_id += 1;
-                let safe_name = sanitize_download_filename(
-                    &remote.file_name,
-                    remote.message_id,
-                    ext_for_mime(&remote.mime),
-                );
-                let dest_path = state.download_dir.join(&safe_name);
                 state.downloads.push(DownloadItem {
                     id,
                     chat_id,
                     message_id,
                     file_name: safe_name,
                     dest_path,
+                    part_path: Some(part_path),
                     size: remote.size,
                     kind: remote.kind,
                     status: DownloadStatus::Queued,
-                    downloaded: 0,
+                    downloaded: resumed_bytes,
                     speed_bps: 0.0,
                     error: None,
                 });
                 state.set_notice(format!("Downloading {}", remote.file_name), false);
-                added = true;
+                changed = true;
+                wake_needed = true;
             }
         }
-        if added {
+        if changed {
+            self.persist();
+        }
+        if wake_needed {
             self.download_wake.notify_one();
         }
         self.notify();
@@ -1891,99 +2084,235 @@ impl Engine {
         if !self.state.read().auth.is_authenticated() {
             return;
         }
-        let files = self.state.read().chat_files.clone();
+        let (files, dir, saved_snapshot) = {
+            let state = self.state.read();
+            (
+                state.chat_files.clone(),
+                state.download_dir.clone(),
+                Arc::clone(&state.saved_files),
+            )
+        };
         if files.is_empty() {
             return;
         }
+
+        struct PreparedDownload {
+            remote: RemoteFileSummary,
+            safe_name: String,
+            dest_path: PathBuf,
+            part_path: PathBuf,
+            resumed_bytes: u64,
+        }
+
+        let mut discovered_saved = Vec::new();
+        let mut candidates = Vec::new();
+        let mut already_saved_count = 0usize;
+
+        for remote in files {
+            let key = (remote.chat_id, remote.message_id);
+            if saved_snapshot.contains_key(&key) {
+                already_saved_count += 1;
+                continue;
+            }
+            let safe_name = sanitize_download_filename(
+                &remote.file_name,
+                remote.message_id,
+                ext_for_mime(&remote.mime),
+            );
+            let dest_path = dir.join(&safe_name);
+            if let Some(len) = is_valid_regular_file(&dest_path) {
+                let size_matches =
+                    (remote.size > 0 && len == remote.size) || (remote.size == 0 && len > 0);
+                if size_matches {
+                    discovered_saved.push((key, dest_path));
+                    already_saved_count += 1;
+                    continue;
+                }
+            }
+            let part_path = deterministic_part_path(&dir, remote.chat_id, remote.message_id);
+            let resumed_bytes = is_valid_regular_file(&part_path)
+                .map(|len| aligned_resume_position(len, remote.size).0)
+                .unwrap_or(0);
+            candidates.push(PreparedDownload {
+                remote,
+                safe_name,
+                dest_path,
+                part_path,
+                resumed_bytes,
+            });
+        }
+
+        if !discovered_saved.is_empty() {
+            let mut catalog = self.persist.saved_catalog.lock();
+            for (k, p) in &discovered_saved {
+                catalog.entry(*k).or_insert_with(|| p.clone());
+            }
+        }
+
         let mut added = 0usize;
+        let mut skipped_active = 0usize;
         {
             let mut state = self.state.write();
-            let dir = state.download_dir.clone();
-            for remote in files {
-                if state.downloads.len() >= MAX_DOWNLOAD_ITEMS {
-                    break;
+            if !discovered_saved.is_empty() {
+                let mut next_saved = (*state.saved_files).clone();
+                for (k, p) in discovered_saved {
+                    next_saved.entry(k).or_insert(p);
                 }
-                let already = state.downloads.iter().any(|d| {
-                    d.chat_id == remote.chat_id
-                        && d.message_id == remote.message_id
+                state.saved_files = Arc::new(next_saved);
+            }
+
+            for candidate in candidates {
+                let key = (candidate.remote.chat_id, candidate.remote.message_id);
+                if state.saved_files.contains_key(&key) {
+                    already_saved_count += 1;
+                    continue;
+                }
+                if let Some(existing) = state.downloads.iter_mut().find(|d| {
+                    d.chat_id == candidate.remote.chat_id
+                        && d.message_id == candidate.remote.message_id
                         && matches!(
                             d.status,
                             DownloadStatus::Queued
                                 | DownloadStatus::Downloading
-                                | DownloadStatus::Completed
+                                | DownloadStatus::Waiting
+                                | DownloadStatus::Paused
+                                | DownloadStatus::Failed
                         )
-                });
-                if already {
+                }) {
+                    match existing.status {
+                        DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Waiting => {
+                            skipped_active += 1;
+                        }
+                        DownloadStatus::Paused | DownloadStatus::Failed => {
+                            existing.status = DownloadStatus::Queued;
+                            existing.speed_bps = 0.0;
+                            existing.error = None;
+                            existing.downloaded = existing.downloaded.max(candidate.resumed_bytes);
+                            if existing.part_path.is_none() {
+                                existing.part_path = Some(candidate.part_path);
+                            }
+                            added += 1;
+                        }
+                        DownloadStatus::Completed => {
+                            already_saved_count += 1;
+                        }
+                    }
                     continue;
+                }
+
+                if state.downloads.len() >= MAX_DOWNLOAD_ITEMS {
+                    break;
                 }
                 let id = self.next_download_id;
                 self.next_download_id += 1;
-                let safe_name = sanitize_download_filename(
-                    &remote.file_name,
-                    remote.message_id,
-                    ext_for_mime(&remote.mime),
-                );
                 state.downloads.push(DownloadItem {
                     id,
-                    chat_id: remote.chat_id,
-                    message_id: remote.message_id,
-                    file_name: safe_name.clone(),
-                    dest_path: dir.join(&safe_name),
-                    size: remote.size,
-                    kind: remote.kind,
+                    chat_id: candidate.remote.chat_id,
+                    message_id: candidate.remote.message_id,
+                    file_name: candidate.safe_name,
+                    dest_path: candidate.dest_path,
+                    part_path: Some(candidate.part_path),
+                    size: candidate.remote.size,
+                    kind: candidate.remote.kind,
                     status: DownloadStatus::Queued,
-                    downloaded: 0,
+                    downloaded: candidate.resumed_bytes,
                     speed_bps: 0.0,
                     error: None,
                 });
                 added += 1;
             }
-            if added > 0 {
+            if added > 0 && already_saved_count > 0 {
+                state.set_notice(
+                    format!(
+                        "Queued {added} file{} · skipped {already_saved_count} already downloaded",
+                        plural(added)
+                    ),
+                    false,
+                );
+            } else if added > 0 {
                 state.set_notice(
                     format!("Queued {added} file{} for download", plural(added)),
                     false,
                 );
+            } else if already_saved_count > 0 && skipped_active == 0 {
+                state.set_notice("All listed files are already downloaded", false);
             } else {
                 state.set_notice("All listed files are already queued or saved", false);
             }
         }
         if added > 0 {
+            self.persist();
             self.download_wake.notify_one();
         }
         self.notify();
     }
 
     fn pause_download(&mut self, download_id: u64) {
-        {
+        let changed = {
             let mut state = self.state.write();
             if let Some(item) = state.downloads.iter_mut().find(|d| d.id == download_id)
                 && matches!(
                     item.status,
-                    DownloadStatus::Queued | DownloadStatus::Downloading
+                    DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Waiting
                 )
             {
                 item.status = DownloadStatus::Paused;
-                item.downloaded = 0;
                 item.speed_bps = 0.0;
+                item.error = None;
+                true
+            } else {
+                false
             }
-        }
+        };
         if let Some(token) = self.download_cancel_tokens.lock().get(&download_id) {
             token.cancel();
+        }
+        if changed {
+            self.persist();
         }
         self.notify();
     }
 
     fn resume_download(&mut self, download_id: u64) {
-        {
+        let (changed, dir) = {
+            let state = self.state.read();
+            (
+                state.downloads.iter().any(|d| {
+                    d.id == download_id
+                        && matches!(
+                            d.status,
+                            DownloadStatus::Paused
+                                | DownloadStatus::Failed
+                                | DownloadStatus::Waiting
+                        )
+                }),
+                state.download_dir.clone(),
+            )
+        };
+        if changed {
             let mut state = self.state.write();
             if let Some(item) = state.downloads.iter_mut().find(|d| d.id == download_id)
-                && matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed)
+                && matches!(
+                    item.status,
+                    DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Waiting
+                )
             {
                 item.status = DownloadStatus::Queued;
-                item.downloaded = 0;
                 item.speed_bps = 0.0;
                 item.error = None;
+                if item.part_path.is_none() {
+                    let parent = item.dest_path.parent().unwrap_or(&dir);
+                    item.part_path = Some(deterministic_part_path(
+                        parent,
+                        item.chat_id,
+                        item.message_id,
+                    ));
+                }
             }
+            drop(state);
+            self.persist();
         }
         self.download_wake.notify_one();
         self.notify();
@@ -1994,10 +2323,22 @@ impl Engine {
             token.cancel();
         }
         self.download_progress.lock().remove(&download_id);
-        self.state
-            .write()
-            .downloads
-            .retain(|item| item.id != download_id);
+        let orphan_part = {
+            let mut state = self.state.write();
+            let part = state
+                .downloads
+                .iter()
+                .find(|item| item.id == download_id && item.status != DownloadStatus::Completed)
+                .and_then(|item| item.part_path.clone());
+            state.downloads.retain(|item| item.id != download_id);
+            part
+        };
+        if let Some(part) = orphan_part {
+            tokio::spawn(async move {
+                let _ = tokio::fs::remove_file(part).await;
+            });
+        }
+        self.persist();
         self.notify();
     }
 
@@ -2015,6 +2356,9 @@ impl Engine {
             );
         }
         drop(state);
+        if removed > 0 {
+            self.persist();
+        }
         self.notify();
     }
 
@@ -2038,6 +2382,8 @@ impl Engine {
             state.download_dir = path.clone();
             state.set_notice(format!("Downloads will save to {}", path.display()), false);
         }
+        self.persist();
+        self.spawn_reconcile_saved_files();
         self.notify();
     }
     async fn enqueue(&mut self, paths: Vec<PathBuf>, mode: UploadMode) {
@@ -2111,6 +2457,7 @@ impl Engine {
                     error: None,
                     retry_at: None,
                     message_id: None,
+                    resume: None,
                 });
                 added += 1;
             }
@@ -2221,7 +2568,6 @@ impl Engine {
                 if matches!(item.status, ItemStatus::Paused | ItemStatus::Waiting) {
                     item.status = ItemStatus::Pending;
                     item.retry_at = None;
-                    item.uploaded = 0;
                     item.speed_bps = 0.0;
                     item.error = None;
                 }
@@ -2334,7 +2680,6 @@ impl Engine {
             }
             if let Some(item) = state.queue.iter_mut().find(|item| item.id == item_id) {
                 item.status = ItemStatus::Pending;
-                item.uploaded = 0;
                 item.speed_bps = 0.0;
                 item.retry_at = None;
                 item.error = None;
@@ -2448,32 +2793,8 @@ impl Engine {
     }
 
     fn persist(&self) {
-        let state = self.state.read();
-        let queue: Vec<PersistedItem> = state
-            .queue
-            .iter()
-            .filter(|item| !item.status.is_finished())
-            .map(|item| PersistedItem {
-                path: item.path.clone(),
-                canonical_path: item.canonical_path.clone(),
-                mode: item.mode,
-                caption: item.caption.clone(),
-                paused: item.status == ItemStatus::Paused,
-            })
-            .collect();
-        let account_id = state
-            .account
-            .as_ref()
-            .map(|account| account.id)
-            .or(self.queue_account);
-        drop(state);
-        let _ = write_json_atomic(
-            &self.paths.queue,
-            &PersistedQueue {
-                items: queue,
-                account_id,
-            },
-        );
+        save_queue(&self.persist, &self.state);
+        save_downloads(&self.persist, &self.state);
     }
 
     fn set_error(&mut self, message: impl Into<String>) {
@@ -2541,8 +2862,9 @@ fn current_dc_addrs(
 }
 
 /// Watches connectivity for the whole process. When the link drops, active
-/// uploads are cancelled and marked as waiting; when it returns, the same queue
-/// order is restored and the interrupted file is retried instead of skipped.
+/// transfers are cancelled and marked as waiting while preserving their progress;
+/// when it returns, the same order is restored and transfers resume instead of
+/// restarting from zero.
 #[allow(clippy::too_many_arguments)]
 async fn network_monitor(
     state: Arc<RwLock<EngineSnapshot>>,
@@ -2550,8 +2872,10 @@ async fn network_monitor(
     wake: Arc<Notify>,
     download_wake: Arc<Notify>,
     cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    download_cancel_tokens: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     target_slot: Arc<Mutex<Option<Target>>>,
     session_slot: Arc<Mutex<Option<Arc<FileSession>>>>,
+    persist: PersistHandles,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 ) {
     loop {
@@ -2559,8 +2883,11 @@ async fn network_monitor(
         let target_ready = target_slot.lock().is_some();
         let mut changed = false;
         let mut cancel_ids: Vec<u64> = Vec::new();
+        let mut dl_cancel_ids: Vec<u64> = Vec::new();
         let mut resume_queue = false;
+        let mut resume_downloads = false;
         let mut notify_restored = false;
+        let mut persist_state = false;
         {
             let mut state = state.write();
             let was_online = state.network_online;
@@ -2570,8 +2897,8 @@ async fn network_monitor(
             }
             if !online {
                 let authenticated = state.auth.is_authenticated();
-                let active = state.queue.iter().any(|item| item.status.is_active());
-                if authenticated && (state.queue_running || active) {
+                let active_upload = state.queue.iter().any(|item| item.status.is_active());
+                if authenticated && (state.queue_running || active_upload) {
                     state.queue_running = false;
                     state.auto_paused = true;
                     state.auto_pause_reason =
@@ -2581,13 +2908,31 @@ async fn network_monitor(
                         if item.status.is_active() {
                             item.status = ItemStatus::Waiting;
                             item.speed_bps = 0.0;
-                            item.uploaded = 0;
                             item.error =
                                 Some("Waiting for the internet connection to return".into());
                             cancel_ids.push(item.id);
                         }
                     }
                     changed = true;
+                    persist_state = true;
+                }
+                if authenticated
+                    && state
+                        .downloads
+                        .iter()
+                        .any(|item| item.status == DownloadStatus::Downloading)
+                {
+                    for item in &mut state.downloads {
+                        if item.status == DownloadStatus::Downloading {
+                            item.status = DownloadStatus::Waiting;
+                            item.speed_bps = 0.0;
+                            item.error =
+                                Some("Waiting for the internet connection to return".into());
+                            dl_cancel_ids.push(item.id);
+                        }
+                    }
+                    changed = true;
+                    persist_state = true;
                 }
             } else {
                 if !was_online || !state.auth.is_authenticated() {
@@ -2597,7 +2942,6 @@ async fn network_monitor(
                     for item in &mut state.queue {
                         if item.status == ItemStatus::Waiting {
                             item.status = ItemStatus::Pending;
-                            item.uploaded = 0;
                             item.speed_bps = 0.0;
                             item.error = None;
                             item.retry_at = None;
@@ -2613,6 +2957,23 @@ async fn network_monitor(
                         resume_queue = true;
                     }
                     changed = true;
+                    persist_state = true;
+                }
+                if state.auth.is_authenticated() {
+                    for item in &mut state.downloads {
+                        if item.status == DownloadStatus::Waiting {
+                            item.status = DownloadStatus::Queued;
+                            item.speed_bps = 0.0;
+                            item.error = None;
+                            resume_downloads = true;
+                            changed = true;
+                            persist_state = true;
+                        }
+                    }
+                    resume_downloads |= state
+                        .downloads
+                        .iter()
+                        .any(|item| item.status == DownloadStatus::Queued);
                 }
             }
         }
@@ -2621,8 +2982,19 @@ async fn network_monitor(
                 token.cancel();
             }
         }
+        for id in dl_cancel_ids {
+            if let Some(token) = download_cancel_tokens.lock().get(&id) {
+                token.cancel();
+            }
+        }
+        if persist_state {
+            save_queue(&persist, &state);
+            save_downloads(&persist, &state);
+        }
         if notify_restored {
             let _ = internal_tx.send(InternalEvent::NetworkRestored);
+        }
+        if notify_restored || resume_downloads {
             download_wake.notify_one();
         }
         if changed {
@@ -3828,87 +4200,84 @@ async fn fetch_topics(client: &Client, peer: PeerRef) -> Result<Vec<TopicSummary
     Ok(topics)
 }
 
-fn load_queue(paths: &AppPaths) -> (Vec<UploadItem>, u64, Option<i64>, bool) {
-    let allow_plaintext = !paths.has_encrypted_state();
-    let mut persisted =
-        match crate::config::read_json_checked::<PersistedQueue>(&paths.queue, allow_plaintext) {
-            crate::config::JsonReadOutcome::Ok(persisted) => persisted,
-            crate::config::JsonReadOutcome::Missing => return (Vec::new(), 1, None, false),
-            crate::config::JsonReadOutcome::Corrupt => return (Vec::new(), 1, None, true),
-        };
-    let account_id = persisted.account_id;
-    // Preserve persisted queue order (manual MoveItem ordering) while bounding
-    // total entries before probing disk files.
-    persisted.items.truncate(MAX_QUEUE_ITEMS);
+async fn reconcile_saved_files_async(
+    state: &Arc<RwLock<EngineSnapshot>>,
+    notifier: &Arc<Notifier>,
+    persist: &PersistHandles,
+) {
+    let (download_dir, visible_files, completed_downloads) = {
+        let guard = state.read();
+        if !guard.auth.is_authenticated() {
+            return;
+        }
+        let mut visible = guard.chat_files.clone();
+        visible.extend(guard.global_files.iter().cloned());
+        let completed: Vec<(i64, i32, PathBuf)> = guard
+            .downloads
+            .iter()
+            .filter(|item| item.status == DownloadStatus::Completed)
+            .map(|item| (item.chat_id, item.message_id, item.dest_path.clone()))
+            .collect();
+        (guard.download_dir.clone(), visible, completed)
+    };
+    let catalog = persist.saved_catalog.lock().clone();
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+        reconcile_saved_files_blocking(
+            &download_dir,
+            &visible_files,
+            &completed_downloads,
+            &catalog,
+            ext_for_mime,
+        )
+    })
+    .await
+    else {
+        return;
+    };
 
-    let mut queue = Vec::new();
-    let mut id = 1u64;
-    for item in persisted.items.into_iter().take(MAX_QUEUE_ITEMS) {
-        // Never restore a relative, UNC, device, ADS path or a symlink/junction target.
-        if !is_safe_local_path(&item.path) {
-            continue;
+    let (stale_removed, discovered) = {
+        let mut catalog_guard = persist.saved_catalog.lock();
+        let before_len = catalog_guard.len();
+        for key in &outcome.stale_keys {
+            catalog_guard.remove(key);
         }
-        if item
-            .path
-            .parent()
-            .and_then(|parent| std::fs::symlink_metadata(parent).ok())
-            .is_some_and(|meta| is_link(&meta))
-        {
-            continue;
-        }
-        let Ok(metadata) = std::fs::symlink_metadata(&item.path) else {
-            continue;
-        };
-        if is_link(&metadata)
-            || !metadata.is_file()
-            || metadata.len() == 0
-            || metadata.len() > MAX_FILE_SIZE
-        {
-            continue;
-        }
-        let Ok(actual_canonical) = std::fs::canonicalize(&item.path) else {
-            continue;
-        };
-        if let Some(expected_canonical) = item.canonical_path.as_ref() {
-            if &actual_canonical != expected_canonical {
-                continue;
+        let stale_removed = catalog_guard.len() != before_len;
+        let mut inserted = false;
+        for (key, path) in &outcome.saved_files {
+            if !catalog_guard.contains_key(key) {
+                catalog_guard.insert(*key, path.clone());
+                inserted = true;
             }
-        } else if ensure_existing_no_reparse_path(&item.path).is_err() {
-            continue;
         }
-        let probe = uploader_media::probe(&item.path).ok();
-        let display_name = clean_display_text(&file_name_of(&item.path));
-        queue.push(UploadItem {
-            id,
-            file_name: if display_name.is_empty() {
-                format!("file_{id}")
-            } else {
-                display_name
-            },
-            path: item.path,
-            canonical_path: Some(actual_canonical),
-            size: metadata.len(),
-            mime: probe
-                .as_ref()
-                .map(|probe| probe.mime.clone())
-                .unwrap_or_else(|| "application/octet-stream".into()),
-            kind: probe.map(|probe| probe.kind).unwrap_or(MediaKind::Document),
-            mode: item.mode,
-            caption: clamp_caption(item.caption),
-            status: if item.paused {
-                ItemStatus::Paused
-            } else {
-                ItemStatus::Pending
-            },
-            uploaded: 0,
-            speed_bps: 0.0,
-            error: None,
-            retry_at: None,
-            message_id: None,
-        });
-        id += 1;
+        let merged = catalog_guard.clone();
+        drop(catalog_guard);
+
+        let mut guard = state.write();
+        if !guard.auth.is_authenticated() {
+            return;
+        }
+        let mut next_saved = merged;
+        for (key, path) in guard.saved_files.iter() {
+            if !outcome.stale_keys.contains(key) {
+                next_saved.entry(*key).or_insert_with(|| path.clone());
+            }
+        }
+        let changed = next_saved.len() != guard.saved_files.len() || !outcome.stale_keys.is_empty();
+        guard.saved_files = Arc::new(next_saved);
+        drop(guard);
+        if changed {
+            notifier.notify();
+        }
+        (stale_removed, inserted)
+    };
+
+    if stale_removed || discovered {
+        save_downloads(persist, state);
     }
-    (queue, id, account_id, false)
+}
+
+fn load_queue(paths: &AppPaths) -> (Vec<UploadItem>, u64, Option<i64>, bool) {
+    load_persisted_queue(paths, clamp_caption, file_name_of)
 }
 
 fn should_clear_previous_account(
@@ -4104,32 +4473,11 @@ fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct PersistedQueue {
-    #[serde(default)]
-    items: Vec<PersistedItem>,
-    /// Telegram account that created the queue. Missing in older files; it is
-    /// filled in after the first successful sign-in.
-    #[serde(default)]
-    account_id: Option<i64>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PersistedItem {
-    path: PathBuf,
-    #[serde(default)]
-    canonical_path: Option<PathBuf>,
-    #[serde(default)]
-    mode: UploadMode,
-    #[serde(default)]
-    caption: String,
-    #[serde(default)]
-    paused: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::write_json_atomic;
+    use crate::persist::{PersistedItem, PersistedQueue};
 
     #[test]
     fn pluralizes_correctly() {
@@ -4208,6 +4556,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: queue_path,
+            downloads: dir.join("downloads.json"),
             ui_prefs: dir.join("ui_prefs.json"),
         };
         let (items, next_id, owner, corrupt) = load_queue(&paths);
@@ -4230,6 +4579,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            downloads: dir.join("downloads.json"),
             ui_prefs: dir.join("ui_prefs.json"),
             dir: dir.clone(),
         };
@@ -4248,6 +4598,7 @@ mod tests {
                 mode: UploadMode::Document,
                 caption: String::new(),
                 paused: false,
+                resume: None,
             }],
             account_id: None,
         };
@@ -4279,6 +4630,7 @@ mod tests {
             config: dir.join("config.json"),
             session: dir.join("session.json"),
             queue: dir.join("queue.json"),
+            downloads: dir.join("downloads.json"),
             ui_prefs: dir.join("ui_prefs.json"),
             dir: dir.clone(),
         };
@@ -4290,6 +4642,7 @@ mod tests {
                     mode: UploadMode::Document,
                     caption: String::new(),
                     paused: true,
+                    resume: None,
                 },
                 PersistedItem {
                     path: second.clone(),
@@ -4297,6 +4650,7 @@ mod tests {
                     mode: UploadMode::Document,
                     caption: String::new(),
                     paused: false,
+                    resume: None,
                 },
             ],
             account_id: Some(99),
@@ -4676,5 +5030,143 @@ mod tests {
         let refs = peer_refs.lock();
         assert_eq!(refs.get(&call_key), Some(&call_ref));
         assert_eq!(refs.get(&contact_key), Some(&contact_ref));
+    }
+
+    #[test]
+    fn persisted_queue_and_downloads_preserve_partial_progress_and_disk_matches() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("amar-gram-persist-resume-{stamp}"));
+        let dl_dir = dir.join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let paths = AppPaths {
+            dir: dir.clone(),
+            config: dir.join("config.json"),
+            session: dir.join("session.json"),
+            queue: dir.join("queue.json"),
+            downloads: dir.join("downloads.json"),
+            ui_prefs: dir.join("ui_prefs.json"),
+        };
+
+        // 1. Upload resume state survives save_queue -> load_queue.
+        let upload_src = dir.join("lesson.mp4");
+        let upload_bytes = vec![0xABu8; 1024 * 1024]; // 1 MiB = 2 parts of 512 KiB
+        std::fs::write(&upload_src, &upload_bytes).unwrap();
+        let mut resume = crate::types::UploadResumeState::new(
+            777_888,
+            512 * 1024,
+            2,
+            false,
+            Some("0123456789abcdef0123456789abcdef".into()),
+            now_unix(),
+        );
+        resume.mark_part_done(0);
+
+        let handles = PersistHandles::new(paths.clone());
+        let state = Arc::new(RwLock::new(EngineSnapshot {
+            account: Some(AccountInfo {
+                id: 55,
+                name: "Test User".into(),
+                username: None,
+                phone: None,
+            }),
+            download_dir: dl_dir.clone(),
+            queue: vec![UploadItem {
+                id: 1,
+                path: upload_src.clone(),
+                canonical_path: std::fs::canonicalize(&upload_src).ok(),
+                file_name: "lesson.mp4".into(),
+                size: upload_bytes.len() as u64,
+                mime: "video/mp4".into(),
+                kind: MediaKind::Video,
+                mode: UploadMode::Document,
+                caption: String::new(),
+                status: ItemStatus::Waiting,
+                uploaded: 512 * 1024,
+                speed_bps: 0.0,
+                error: None,
+                retry_at: None,
+                message_id: None,
+                resume: Some(resume),
+            }],
+            ..EngineSnapshot::default()
+        }));
+        save_queue(&handles, &state);
+        let (reloaded_q, _, owner, q_corrupt) = load_queue(&paths);
+        assert!(!q_corrupt);
+        assert_eq!(owner, Some(55));
+        assert_eq!(reloaded_q.len(), 1);
+        assert_eq!(reloaded_q[0].uploaded, 512 * 1024);
+        assert!(reloaded_q[0].resume.is_some());
+
+        // 2. Partial download .part file aligns on reload and pre-existing disk files reconcile.
+        let part_path = deterministic_part_path(&dl_dir, 1001, 42);
+        std::fs::write(&part_path, vec![0xCDu8; 512 * 1024 + 12_345]).unwrap();
+        let existing_video = dl_dir.join("existing_clip.mp4");
+        std::fs::write(&existing_video, vec![0x11u8; 2048]).unwrap();
+
+        {
+            let mut guard = state.write();
+            guard.downloads.push(DownloadItem {
+                id: 1,
+                chat_id: 1001,
+                message_id: 42,
+                file_name: "partial.mp4".into(),
+                dest_path: dl_dir.join("partial.mp4"),
+                part_path: Some(part_path.clone()),
+                size: 2 * 1024 * 1024,
+                kind: MediaKind::Video,
+                status: DownloadStatus::Downloading,
+                downloaded: 512 * 1024 + 12_345,
+                speed_bps: 1000.0,
+                error: None,
+            });
+        }
+        save_downloads(&handles, &state);
+        let loaded_dl = load_downloads(&paths);
+        assert!(!loaded_dl.corrupt);
+        assert_eq!(loaded_dl.account_id, Some(55));
+        assert_eq!(loaded_dl.items.len(), 1);
+        assert_eq!(loaded_dl.items[0].status, DownloadStatus::Queued);
+        assert_eq!(loaded_dl.items[0].downloaded, 512 * 1024);
+
+        let remote_visible = vec![
+            RemoteFileSummary {
+                chat_id: 1001,
+                chat_title: "Course".into(),
+                message_id: 99,
+                file_name: "existing_clip.mp4".into(),
+                size: 2048,
+                mime: "video/mp4".into(),
+                kind: MediaKind::Video,
+                date_unix: 100,
+                caption: String::new(),
+            },
+            RemoteFileSummary {
+                chat_id: 1001,
+                chat_title: "Course".into(),
+                message_id: 100,
+                file_name: "missing_clip.mp4".into(),
+                size: 4096,
+                mime: "video/mp4".into(),
+                kind: MediaKind::Video,
+                date_unix: 101,
+                caption: String::new(),
+            },
+        ];
+        let outcome = reconcile_saved_files_blocking(
+            &dl_dir,
+            &remote_visible,
+            &[],
+            &loaded_dl.catalog,
+            ext_for_mime,
+        );
+        assert_eq!(outcome.saved_files.get(&(1001, 99)), Some(&existing_video));
+        assert!(!outcome.saved_files.contains_key(&(1001, 100)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
