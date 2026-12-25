@@ -84,7 +84,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.release.outputs.should_release == 'true'
         with:
-          targets: x86_64-pc-windows-gnullvm
+          targets: x86_64-pc-windows-msvc
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -110,12 +110,12 @@ jobs:
       - name: Build portable zip
         if: steps.release.outputs.should_release == 'true'
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-portable.ps1 -Target x86_64-pc-windows-gnullvm
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-portable.ps1 -Target x86_64-pc-windows-msvc
 
       - name: Build MSI installer
         if: steps.release.outputs.should_release == 'true'
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\installer\build-installer.ps1 -SkipBuild -Target x86_64-pc-windows-gnullvm
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\installer\build-installer.ps1 -SkipBuild -Target x86_64-pc-windows-msvc
 
       - name: Publish GitHub Release
         if: steps.release.outputs.should_release == 'true'
