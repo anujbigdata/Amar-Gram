@@ -58,7 +58,7 @@ jobs:
               throw "Tag $($env:GITHUB_REF_NAME) does not match Cargo.toml workspace version $version"
             }
             "should_release=true" >> $env:GITHUB_OUTPUT
-            Write-Host "Tag push $tag: releasing."
+            Write-Host "Tag push ${tag}: releasing."
           } else {
             $existing = git ls-remote --tags origin "refs/tags/$tag"
             if (-not [string]::IsNullOrWhiteSpace(($existing -join ''))) {
@@ -66,7 +66,7 @@ jobs:
               Write-Host "::notice title=No release::Version $tag already has a tag/release, skipping. Bump Cargo.toml on dev before merging to main to release a new version."
             } else {
               "should_release=true" >> $env:GITHUB_OUTPUT
-              Write-Host "Merge to main with untagged version $tag: releasing."
+              Write-Host "Merge to main with untagged version ${tag}: releasing."
             }
           }
 
