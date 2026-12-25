@@ -22,7 +22,6 @@ use uploader_win_glass::WinBackdrop;
 use crate::glass::{GlassBackdrop, LoginLayout, WorkspaceGlassLayout};
 use crate::icons::{self, Icon};
 use crate::motion::{self, Curve};
-use crate::reveal::ThemeReveal;
 use crate::theme::{self, Palette, ThemeMode};
 use crate::widgets;
 
@@ -287,7 +286,6 @@ pub struct UploaderApp {
     last_sync: Instant,
 
     theme: ThemeMode,
-    theme_reveal: ThemeReveal,
     palette: Palette,
     last_theme_t: f32,
 
@@ -414,7 +412,6 @@ impl UploaderApp {
             dirty,
             last_sync: Instant::now(),
             theme,
-            theme_reveal: ThemeReveal::new(theme),
             palette: *theme.palette(),
             last_theme_t: if theme == ThemeMode::Light { 1.0 } else { 0.0 },
             glass: GlassBackdrop::new(cc),
@@ -898,18 +895,19 @@ impl UploaderApp {
         self.snapshot = next;
     }
 
-    fn update_theme_transition(&mut self, ctx: &egui::Context) {
-        if let Some(mode) = self.theme_reveal.update(ctx) {
-            self.palette = *mode.palette();
-            self.last_theme_t = if mode == ThemeMode::Light { 1.0 } else { 0.0 };
-            theme::apply(ctx, mode);
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let desired_dark = self.theme == ThemeMode::Dark;
+        if self.palette.dark != desired_dark {
+            self.palette = *self.theme.palette();
+            self.last_theme_t = if desired_dark { 0.0 } else { 1.0 };
+            theme::apply(ctx, self.theme);
         }
     }
 
-    fn toggle_theme(&mut self, ctx: &egui::Context, origin: egui::Pos2) {
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.theme = self.theme.toggle();
-        self.theme_reveal.begin(ctx, self.theme, origin);
         self.save_prefs();
+        ctx.request_repaint();
     }
 
     fn save_prefs(&self) {
@@ -1325,19 +1323,11 @@ impl eframe::App for UploaderApp {
             self.last_sync = Instant::now();
         }
 
-        self.update_theme_transition(&ctx);
+        self.sync_theme(&ctx);
         self.sync_avatar_texture(&ctx);
         let glass_authenticated = self.snapshot.auth.is_authenticated();
-        let glass_theme = if self.palette.dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
+        let glass_theme = self.theme;
         let glass_key = (self.palette.dark, self.backdrop);
-        if self.last_applied_glass != Some(glass_key) {
-            let _ = uploader_win_glass::apply_window_glass(frame, self.palette.dark, self.backdrop);
-            self.last_applied_glass = Some(glass_key);
-        }
 
         self.drop_files(&ctx);
         self.send_caption_if_due();
@@ -1370,7 +1360,13 @@ impl eframe::App for UploaderApp {
         self.confirm_windows(&ctx);
         self.toast(&ctx);
         self.drop_overlay(&ctx);
-        self.theme_reveal.paint(&ctx);
+
+        // Sync the native DWM title bar after all UI and Liquid Glass surfaces
+        // are updated for this frame so top bar and content switch together cleanly.
+        if self.last_applied_glass != Some(glass_key) {
+            let _ = uploader_win_glass::apply_window_glass(frame, self.palette.dark, self.backdrop);
+            self.last_applied_glass = Some(glass_key);
+        }
 
         // Avoid burning idle CPU/GPU with an unconditional 150ms poll loop.
         // EngineHandle::set_repaint_callback wakes egui on engine events; only
@@ -1466,7 +1462,7 @@ impl UploaderApp {
                             p.muted,
                         );
                         if response.clicked() {
-                            self.toggle_theme(&ctx, response.rect.center());
+                            self.toggle_theme(&ctx);
                         }
                     });
             });
@@ -2601,7 +2597,7 @@ impl UploaderApp {
                                 true,
                             );
                             if btn.clicked() {
-                                self.toggle_theme(ctx, btn.rect.center());
+                                self.toggle_theme(ctx);
                                 self.filter_popover_open = false;
                             }
                         });
@@ -3247,382 +3243,103 @@ impl UploaderApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
 
-                if p.dark {
-                    // Telegram Dark Settings layout: centered avatar with camera badge +
-                    // centered identity header, followed by #212124 grouped card sections.
-                    if let Some(account) = self.snapshot.account.clone() {
-                        ui.add_space(4.0);
-                        ui.vertical_centered(|ui| {
-                            let updating = self.snapshot.profile_updating;
-                            let sense = if updating {
-                                Sense::hover()
-                            } else {
-                                Sense::click()
-                            };
-                            let (av_rect, av_resp) =
-                                ui.allocate_exact_size(Vec2::splat(76.0), sense);
-                            let av_hover = motion::transition_bool(
-                                ui.ctx(),
-                                av_resp.id.with("hover"),
-                                av_resp.hovered() && !updating,
-                                0.12,
-                                Curve::EaseOutStrong,
-                            );
-                            if av_hover > 0.01 {
-                                ui.painter().circle_stroke(
-                                    av_rect.center(),
-                                    38.5,
-                                    Stroke::new(2.0, motion::with_alpha(p.accent, 0.75 * av_hover)),
-                                );
-                            }
-                            self.paint_account_avatar(
-                                ui.painter(),
-                                p,
+                if let Some(account) = self.snapshot.account.clone() {
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        let updating = self.snapshot.profile_updating;
+                        let sense = if updating {
+                            Sense::hover()
+                        } else {
+                            Sense::click()
+                        };
+                        let (av_rect, av_resp) = ui.allocate_exact_size(Vec2::splat(76.0), sense);
+                        let av_hover = motion::transition_bool(
+                            ui.ctx(),
+                            av_resp.id.with("hover"),
+                            av_resp.hovered() && !updating,
+                            0.12,
+                            Curve::EaseOutStrong,
+                        );
+                        if av_hover > 0.01 {
+                            ui.painter().circle_stroke(
                                 av_rect.center(),
-                                72.0,
-                                &account.name,
+                                38.5,
+                                Stroke::new(2.0, motion::with_alpha(p.accent, 0.75 * av_hover)),
                             );
-                            let badge_center = av_rect.right_bottom() - vec2(12.0, 12.0);
-                            ui.painter().circle_filled(
-                                badge_center,
-                                12.5,
-                                Color32::from_rgb(0x18, 0x18, 0x18),
-                            );
-                            ui.painter().circle_filled(badge_center, 10.5, p.accent);
-                            icons::paint_centered(
-                                ui.painter(),
-                                badge_center,
-                                12.0,
-                                Icon::Camera,
-                                Color32::WHITE,
-                                1.6,
-                            );
-                            if av_resp.on_hover_text("Set profile photo").clicked() && !updating {
-                                self.pick_profile_photo();
-                            }
-
-                            ui.add_space(8.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&account.name)
-                                        .font(theme::semibold(17.0))
-                                        .color(p.text),
-                                )
-                                .truncate(),
-                            );
-                            let detail =
-                                match (account.phone.as_deref(), account.username.as_deref()) {
-                                    (Some(ph), Some(u)) => format!("{ph} · @{u}"),
-                                    (Some(ph), None) => ph.to_string(),
-                                    (None, Some(u)) => format!("@{u}"),
-                                    (None, None) => "Telegram account".to_string(),
-                                };
-                            ui.add(
-                                egui::Label::new(RichText::new(detail).size(11.5).color(p.muted))
-                                    .truncate(),
-                            );
-                        });
-                        ui.add_space(4.0);
-                    }
-
-                    // Primary grouped dark settings card
-                    let g1 = theme::nested_card_frame(p).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if self.snapshot.account.is_some() {
-                            if settings_action_row(
-                                ui,
-                                p,
-                                Icon::User,
-                                Color32::from_rgb(0x2B, 0x95, 0xEC),
-                                "Account",
-                                "Number, Username, Photo",
-                            ) {
-                                self.sidebar_tab = SidebarTab::Profile;
-                            }
-                            ui.add_space(7.0);
-                            widgets::divider(ui, p);
-                            ui.add_space(7.0);
+                        }
+                        self.paint_account_avatar(
+                            ui.painter(),
+                            p,
+                            av_rect.center(),
+                            72.0,
+                            &account.name,
+                        );
+                        let badge_center = av_rect.right_bottom() - vec2(12.0, 12.0);
+                        ui.painter().circle_filled(badge_center, 12.5, p.panel);
+                        ui.painter().circle_filled(badge_center, 10.5, p.accent);
+                        icons::paint_centered(
+                            ui.painter(),
+                            badge_center,
+                            12.0,
+                            Icon::Camera,
+                            Color32::WHITE,
+                            1.6,
+                        );
+                        if av_resp.on_hover_text("Set profile photo").clicked() && !updating {
+                            self.pick_profile_photo();
                         }
 
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut dark = self.theme == ThemeMode::Dark;
-                                let sw = widgets::toggle_switch(ui, p, &mut dark);
-                                if sw.changed() {
-                                    self.toggle_theme(&ctx, sw.rect.center());
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    settings_icon_chip_round(
-                                        ui,
-                                        Icon::Sun,
-                                        Color32::from_rgb(0xF5, 0x9E, 0x0B),
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Dark appearance")
-                                                    .font(theme::semibold(13.0))
-                                                    .color(p.text),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Toggle light / dark")
-                                                    .size(11.0)
-                                                    .color(p.muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                });
-                            });
-                        });
-                        ui.add_space(7.0);
-                        widgets::divider(ui, p);
-                        ui.add_space(7.0);
-
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut open = self.inspector_open;
-                                if widgets::toggle_switch(ui, p, &mut open).changed() {
-                                    self.inspector_open = open;
-                                    self.save_prefs();
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    settings_icon_chip_round(
-                                        ui,
-                                        Icon::Sliders,
-                                        Color32::from_rgb(0x5E, 0x6A, 0xDF),
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Upload settings drawer")
-                                                    .font(theme::semibold(13.0))
-                                                    .color(p.text),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Delivery & caption inspector")
-                                                    .size(11.0)
-                                                    .color(p.muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                });
-                            });
-                        });
-                        ui.add_space(7.0);
-                        widgets::divider(ui, p);
-                        ui.add_space(7.0);
-
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut show = self.show_joined;
-                                if widgets::toggle_switch(ui, p, &mut show).changed() {
-                                    self.show_joined = show;
-                                    self.save_prefs();
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    settings_icon_chip_round(
-                                        ui,
-                                        Icon::Chats,
-                                        Color32::from_rgb(0x25, 0xA6, 0xD9),
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Include joined chats")
-                                                    .font(theme::semibold(13.0))
-                                                    .color(p.text),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Non-owner groups & channels")
-                                                    .size(11.0)
-                                                    .color(p.muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                });
-                            });
-                        });
-                        ui.add_space(7.0);
-                        widgets::divider(ui, p);
-                        ui.add_space(7.0);
-
-                        ui.horizontal(|ui| {
-                            settings_icon_chip_round(
-                                ui,
-                                Icon::Folder,
-                                Color32::from_rgb(0x36, 0xB5, 0xC2),
-                            );
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new("Data and Storage")
-                                        .font(theme::semibold(13.0))
-                                        .color(p.text),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            self.snapshot.download_dir.display().to_string(),
-                                        )
-                                        .size(10.8)
-                                        .color(p.muted),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(self.snapshot.download_dir.display().to_string());
-                            });
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if widgets::secondary_button(
-                                ui,
-                                p,
-                                "Change folder",
-                                Some(Icon::Folder),
-                                true,
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&account.name)
+                                    .font(theme::semibold(17.0))
+                                    .color(p.text),
                             )
-                            .clicked()
-                            {
-                                self.pick_download_folder();
-                            }
-                            if widgets::ghost_button(ui, p, "Data folder").clicked() {
-                                self.open_data_folder();
-                            }
-                        });
+                            .truncate(),
+                        );
+                        let detail = match (account.phone.as_deref(), account.username.as_deref()) {
+                            (Some(ph), Some(u)) => format!("{ph} · @{u}"),
+                            (Some(ph), None) => ph.to_string(),
+                            (None, Some(u)) => format!("@{u}"),
+                            (None, None) => "Telegram account".to_string(),
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).size(11.5).color(p.muted))
+                                .truncate(),
+                        );
                     });
-                    theme::paint_top_specular(ui.painter(), g1.response.rect, 12.0, p.highlight);
+                    ui.add_space(4.0);
+                }
 
-                    // Secondary grouped card: About + Sign out
-                    let g2 = theme::nested_card_frame(p).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                // Primary grouped settings card (shared across Dark & Light themes)
+                let g1 = theme::nested_card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if self.snapshot.account.is_some() {
                         if settings_action_row(
                             ui,
                             p,
-                            Icon::Info,
-                            Color32::from_rgb(0x8B, 0x6C, 0xE8),
-                            "About Amar Gram",
-                            "Version & local storage details",
+                            Icon::User,
+                            Color32::from_rgb(0x2B, 0x95, 0xEC),
+                            "Account",
+                            "Number, Username, Photo",
                         ) {
-                            self.help_open = true;
+                            self.sidebar_tab = SidebarTab::Profile;
                         }
                         ui.add_space(7.0);
                         widgets::divider(ui, p);
                         ui.add_space(7.0);
-                        ui.horizontal(|ui| {
-                            settings_icon_chip_round(ui, Icon::Logout, p.danger);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(
-                                    RichText::new("Session")
-                                        .font(theme::semibold(13.0))
-                                        .color(p.text),
-                                );
-                                ui.label(
-                                    RichText::new("Sign out of this account")
-                                        .size(11.0)
-                                        .color(p.muted),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::danger_button(ui, p, "Sign out", true).clicked() {
-                                    self.confirm_logout = true;
-                                }
-                            });
-                        });
-                    });
-                    theme::paint_top_specular(ui.painter(), g2.response.rect, 12.0, p.highlight);
+                    }
 
-                    ui.add_space(74.0);
-                    return;
-                }
-
-                if let Some(account) = self.snapshot.account.clone() {
-                    let id_card = theme::nested_card_frame(p)
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if widgets::ghost_button(ui, p, "Profile").clicked() {
-                                        self.sidebar_tab = SidebarTab::Profile;
-                                    }
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        let (av_rect, _) = ui
-                                            .allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                                        self.paint_account_avatar(
-                                            ui.painter(),
-                                            p,
-                                            av_rect.center(),
-                                            42.0,
-                                            &account.name,
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&account.name)
-                                                        .font(theme::semibold(14.5))
-                                                        .color(p.text),
-                                                )
-                                                .truncate(),
-                                            );
-                                            let detail = match (
-                                                account.phone.as_deref(),
-                                                account.username.as_deref(),
-                                            ) {
-                                                (Some(ph), Some(u)) => format!("{ph} · @{u}"),
-                                                (Some(ph), None) => ph.to_string(),
-                                                (None, Some(u)) => format!("@{u}"),
-                                                (None, None) => "Telegram account".to_string(),
-                                            };
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(detail).size(11.0).color(p.muted),
-                                                )
-                                                .truncate(),
-                                            );
-                                        });
-                                    });
-                                });
-                            });
-                        });
-                    theme::paint_top_specular(
-                        ui.painter(),
-                        id_card.response.rect,
-                        12.0,
-                        p.highlight,
-                    );
-                }
-
-                // Group 1: Appearance
-                theme::nested_card_frame(p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut dark = self.theme == ThemeMode::Dark;
                             let sw = widgets::toggle_switch(ui, p, &mut dark);
                             if sw.changed() {
-                                self.toggle_theme(&ctx, sw.rect.center());
+                                self.toggle_theme(&ctx);
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                settings_icon_chip(
+                                settings_icon_chip_round(
                                     ui,
                                     Icon::Sun,
                                     Color32::from_rgb(0xF5, 0x9E, 0x0B),
@@ -3649,11 +3366,10 @@ impl UploaderApp {
                             });
                         });
                     });
-                });
+                    ui.add_space(7.0);
+                    widgets::divider(ui, p);
+                    ui.add_space(7.0);
 
-                // Group 2: Workspace preferences & Storage
-                theme::nested_card_frame(p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut open = self.inspector_open;
@@ -3662,25 +3378,37 @@ impl UploaderApp {
                                 self.save_prefs();
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                settings_icon_chip(
+                                settings_icon_chip_round(
                                     ui,
                                     Icon::Sliders,
                                     Color32::from_rgb(0x5E, 0x6A, 0xDF),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Upload settings drawer")
-                                            .font(theme::semibold(12.5))
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Upload settings drawer")
+                                                .font(theme::semibold(13.0))
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Delivery & caption inspector")
+                                                .size(11.0)
+                                                .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
                         });
                     });
                     ui.add_space(7.0);
                     widgets::divider(ui, p);
                     ui.add_space(7.0);
+
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut show = self.show_joined;
@@ -3689,38 +3417,54 @@ impl UploaderApp {
                                 self.save_prefs();
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                settings_icon_chip(
+                                settings_icon_chip_round(
                                     ui,
                                     Icon::Chats,
-                                    Color32::from_rgb(0x1F, 0x9C, 0xD6),
+                                    Color32::from_rgb(0x25, 0xA6, 0xD9),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Include joined chats")
-                                            .font(theme::semibold(12.5))
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Include joined chats")
+                                                .font(theme::semibold(13.0))
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Non-owner groups & channels")
+                                                .size(11.0)
+                                                .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
                         });
                     });
                     ui.add_space(7.0);
                     widgets::divider(ui, p);
                     ui.add_space(7.0);
+
                     ui.horizontal(|ui| {
-                        settings_icon_chip(ui, Icon::Folder, Color32::from_rgb(0x2B, 0x95, 0xEC));
+                        settings_icon_chip_round(
+                            ui,
+                            Icon::Folder,
+                            Color32::from_rgb(0x2B, 0x95, 0xEC),
+                        );
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
-                                RichText::new("Download folder")
-                                    .font(theme::semibold(12.5))
+                                RichText::new("Data and Storage")
+                                    .font(theme::semibold(13.0))
                                     .color(p.text),
                             );
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(self.snapshot.download_dir.display().to_string())
-                                        .size(10.5)
+                                        .size(10.8)
                                         .color(p.muted),
                                 )
                                 .truncate(),
@@ -3747,15 +3491,39 @@ impl UploaderApp {
                         }
                     });
                 });
+                theme::paint_top_specular(ui.painter(), g1.response.rect, 12.0, p.highlight);
 
-                // Group 3: App info & Sign out
-                theme::nested_card_frame(p).show(ui, |ui| {
+                // Secondary grouped card: About + Session
+                let g2 = theme::nested_card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    if settings_action_row(
+                        ui,
+                        p,
+                        Icon::Info,
+                        Color32::from_rgb(0x8B, 0x6C, 0xE8),
+                        "About Amar Gram",
+                        "Version & local storage details",
+                    ) {
+                        self.help_open = true;
+                    }
+                    ui.add_space(7.0);
+                    widgets::divider(ui, p);
+                    ui.add_space(7.0);
                     ui.horizontal(|ui| {
-                        settings_icon_chip(ui, Icon::Info, Color32::from_rgb(0x6C, 0x73, 0x80));
-                        if widgets::ghost_button(ui, p, "About Amar Gram").clicked() {
-                            self.help_open = true;
-                        }
+                        settings_icon_chip_round(ui, Icon::Logout, p.danger);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                RichText::new("Session")
+                                    .font(theme::semibold(13.0))
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                RichText::new("Sign out of this account")
+                                    .size(11.0)
+                                    .color(p.muted),
+                            );
+                        });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::danger_button(ui, p, "Sign out", true).clicked() {
                                 self.confirm_logout = true;
@@ -3763,6 +3531,8 @@ impl UploaderApp {
                         });
                     });
                 });
+                theme::paint_top_specular(ui.painter(), g2.response.rect, 12.0, p.highlight);
+
                 ui.add_space(74.0);
             });
     }
@@ -4261,23 +4031,6 @@ impl UploaderApp {
                             .clicked()
                             {
                                 self.toggle_inspector_responsive(available_w, show_inspector);
-                            }
-                            let theme_icon = match self.theme {
-                                ThemeMode::Dark => Icon::Sun,
-                                ThemeMode::Light => Icon::Moon,
-                            };
-                            let theme_btn = widgets::icon_button(
-                                ui,
-                                p,
-                                theme_icon,
-                                if self.theme == ThemeMode::Dark {
-                                    "Switch to light mode"
-                                } else {
-                                    "Switch to dark mode"
-                                },
-                            );
-                            if theme_btn.clicked() {
-                                self.toggle_theme(ui.ctx(), theme_btn.rect.center());
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 if widgets::icon_button_sized(
@@ -6726,7 +6479,11 @@ fn folder_rail_item(
         sel_t,
     );
     let icon_center = pos2(draw_rect.center().x, draw_rect.top() + 20.0);
-    icons::paint_centered_weighted(painter, icon_center, 22.0, icon, fg, active || sel_t > 0.5);
+    if icon == Icon::Folder {
+        icons::paint_macos_folder(painter, icon_center, 22.0, active || sel_t > 0.5, p.dark);
+    } else {
+        icons::paint_centered_weighted(painter, icon_center, 22.0, icon, fg, active || sel_t > 0.5);
+    }
 
     if unread_count > 0 {
         widgets::paint_unread_badge_cutout(
@@ -7059,19 +6816,6 @@ fn contact_row_liquid(
         );
     }
     response.clicked()
-}
-
-fn settings_icon_chip(ui: &mut egui::Ui, icon: Icon, tint: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(7), tint);
-    icons::paint_centered(
-        ui.painter(),
-        rect.center(),
-        14.5,
-        icon,
-        Color32::WHITE,
-        1.65,
-    );
 }
 
 fn settings_icon_chip_round(ui: &mut egui::Ui, icon: Icon, tint: Color32) {
