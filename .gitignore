@@ -1,5 +1,6 @@
 /target
 /dist
+/.wix
 **/*.rs.bk
 
 # Local Telegram credentials and uploader state. These normally live in

@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Amar Gram per-machine MSI installer definition (WiX Toolset v4+).
+  Tokens replaced by build-installer.ps1 in a staged copy:
+    __VERSION__   - package/product version, from Cargo.toml workspace version
+    __STAGEDDIR__ - absolute staging directory containing amar-gram.exe,
+                    LICENSE, README.txt, LICENSE.rtf and amar-gram.ico
+  UpgradeCode is stable for the lifetime of the product: never change it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+      Name="Amar Gram"
+      Manufacturer="Amar Gram"
+      Version="__VERSION__"
+      UpgradeCode="{8BA04072-B532-4A82-97D0-FF27D5FBDC31}"
+      Scope="perMachine"
+      Compressed="yes">
+
+    <Icon Id="ProductIcon" SourceFile="__STAGEDDIR__\amar-gram.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
+
+    <MajorUpgrade
+        Schedule="afterInstallValidate"
+        AllowSameVersionUpgrades="yes"
+        AllowDowngrades="no"
+        DowngradeErrorMessage="A newer version of Amar Gram is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="__STAGEDDIR__\LICENSE.rtf" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="AmarGram">
+        <Component Id="ExeComponent" Guid="*">
+          <File Id="AmarGramExe" Source="__STAGEDDIR__\amar-gram.exe" KeyPath="yes" Checksum="yes" />
+          <RemoveFolder Id="CleanInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        </Component>
+        <Component Id="LicenseComponent" Guid="*">
+          <File Id="LicenseFile" Source="__STAGEDDIR__\LICENSE" KeyPath="yes" Checksum="yes" />
+        </Component>
+        <Component Id="ReadmeComponent" Guid="*">
+          <File Id="ReadmeFile" Source="__STAGEDDIR__\README.txt" KeyPath="yes" Checksum="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="Amar Gram">
+        <Component Id="AppShortcutComponent" Guid="*">
+          <Shortcut
+              Id="AppShortcut"
+              Name="Amar Gram"
+              Description="Amar Gram"
+              Target="[#AmarGramExe]"
+              WorkingDirectory="INSTALLFOLDER">
+            <Icon Id="AppShortcutIcon" SourceFile="__STAGEDDIR__\amar-gram.ico" />
+          </Shortcut>
+          <RegistryValue
+              Root="HKCU"
+              Key="Software\AmarGram"
+              Name="Installed"
+              Type="string"
+              Value="1"
+              KeyPath="yes" />
+          <RemoveFolder Id="CleanAppMenuFolder" Directory="AppMenuFolder" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+  </Package>
+</Wix>

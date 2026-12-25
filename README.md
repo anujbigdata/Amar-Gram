@@ -5,10 +5,22 @@ channel you own. Files are sent **as documents**, **one at a time**, in **natura
 (1, 2, 3, 10 rather than 1, 10, 2, 3), with pause, resume, automatic recovery
 from a dropped internet connection, and per-file progress.
 
-## Download (portable)
+## Download
 
-Download the latest portable Windows x64 build from
+Download the latest Windows x64 build from
 [GitHub Releases](https://github.com/anujbigdata/Amar-Gram/releases):
+
+### Installer (recommended)
+
+1. Download `Amar-Gram-v<version>-windows-x64-setup.msi` and its `.sha256` file.
+2. Verify the MSI in PowerShell:
+   `Get-FileHash .\Amar-Gram-v<version>-windows-x64-setup.msi -Algorithm SHA256`
+3. Run the MSI. It installs per-machine to `%ProgramFiles%\AmarGram` (an administrator
+   prompt is expected), adds an **Amar Gram** Start Menu shortcut, and appears in
+   Settings > Apps for repair or uninstall. Uninstalling removes the app but keeps your
+   `%APPDATA%\AmarGram` profile (session, config, and queue).
+
+### Portable
 
 1. Download `Amar-Gram-v<version>-windows-x64-portable.zip` and its `.sha256` file.
 2. Verify the zip in PowerShell:
@@ -16,9 +28,10 @@ Download the latest portable Windows x64 build from
 3. Extract the zip, open the `Amar-Gram-v<version>-windows-x64` folder, and run
    `amar-gram.exe`.
 
-No installer is required. The bundle contains the statically linked x64 executable,
-`README.txt`, and `LICENSE`; app data is still stored in `%APPDATA%\AmarGram`.
-Builds are not code-signed, so Windows SmartScreen may show a warning on first launch.
+No installer is required for the portable option. The bundle contains the statically linked
+x64 executable, `README.txt`, and `LICENSE`; app data is still stored in
+`%APPDATA%\AmarGram`. Builds are not code-signed, so Windows SmartScreen may show a warning
+on first launch.
 
 Built with **100% pure Rust**:
 
@@ -58,6 +71,21 @@ The script builds `x86_64-pc-windows-msvc` with the C runtime linked statically 
 writes `Amar-Gram-v<version>-windows-x64-portable.zip` plus a `.sha256` checksum to
 `dist/`. To publish a release, tag the matching version (for example `v0.1.0`) and
 attach both generated files to the GitHub Release.
+
+### MSI installer
+
+Packaging the installer requires the WiX CLI (`winget install --id WiXToolset.WiXCLI -e`)
+and reads the version from `Cargo.toml`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\installer\build-installer.ps1
+```
+
+The script builds the executable, stages it with `LICENSE`, `README.txt`, and
+`amar-gram.ico`, and compiles `packaging/installer/AmarGram.wxs` into
+`Amar-Gram-v<version>-windows-x64-setup.msi` plus a `.sha256` checksum in `dist/`. The MSI
+installs per-machine to `%ProgramFiles%\AmarGram`; attach it to the GitHub Release
+alongside the portable zip.
 
 ## First run
 
