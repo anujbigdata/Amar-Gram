@@ -91,29 +91,30 @@ pub const DARK: Palette = Palette {
 
 pub const LIGHT: Palette = Palette {
     dark: false,
-    // Luminous frosted glass surfaces matching macOS Light Liquid Glass & Fluent 2 Acrylic.
-    bg: rgba(0xF2, 0xF5, 0xFA, 28),
-    panel: rgba(0xFF, 0xFF, 0xFF, 118),
-    card: rgba(0xFF, 0xFF, 0xFF, 76),
-    card_hover: rgba(0xFF, 0xFF, 0xFF, 168),
-    card_active: rgba(0xE7, 0xEE, 0xF8, 198),
-    input: rgba(0xF6, 0xF8, 0xFC, 150),
-    stroke: rgba(0x14, 0x1C, 0x28, 28),
-    stroke_strong: rgba(0x14, 0x1C, 0x28, 52),
-    highlight: rgba(0xFF, 0xFF, 0xFF, 235),
-    text: Color32::from_rgb(0x14, 0x18, 0x20),
-    muted: Color32::from_rgb(0x4E, 0x59, 0x6A),
-    faint: Color32::from_rgb(0x6E, 0x7A, 0x8C),
-    accent: Color32::from_rgb(0x20, 0x9C, 0x44),
-    accent_hover: Color32::from_rgb(0x28, 0xB0, 0x4E),
-    accent_pressed: Color32::from_rgb(0x1B, 0x83, 0x38),
-    accent_soft: rgba(0x20, 0x9C, 0x44, 34),
+    // Minimalist Light Liquid Glass: crisp #FFFFFF surfaces over cool #F1F1F3 canvas.
+    bg: rgba(0xF1, 0xF1, 0xF3, 215),
+    panel: rgba(0xFF, 0xFF, 0xFF, 224),
+    card: rgba(0xFF, 0xFF, 0xFF, 214),
+    card_hover: Color32::from_rgb(0xEB, 0xF5, 0xFE),
+    card_active: Color32::from_rgb(0xDC, 0xEC, 0xFC),
+    input: Color32::from_rgb(0xF1, 0xF1, 0xF3),
+    stroke: rgba(0x12, 0x16, 0x1F, 18),
+    stroke_strong: rgba(0x12, 0x16, 0x1F, 34),
+    highlight: rgba(0xFF, 0xFF, 0xFF, 245),
+    text: Color32::from_rgb(0x12, 0x16, 0x1F),
+    muted: Color32::from_rgb(0x6C, 0x73, 0x80),
+    faint: Color32::from_rgb(0x90, 0x97, 0xA4),
+    // Telegram Azure Blue (zero GitHub green in Light Mode).
+    accent: Color32::from_rgb(0x24, 0x81, 0xCC),
+    accent_hover: Color32::from_rgb(0x33, 0x90, 0xEC),
+    accent_pressed: Color32::from_rgb(0x1B, 0x6E, 0xB4),
+    accent_soft: Color32::from_rgb(0xEB, 0xF5, 0xFE),
     on_accent: Color32::WHITE,
-    success: Color32::from_rgb(0x1A, 0x8A, 0x3C),
-    warning: Color32::from_rgb(0xA6, 0x6E, 0x00),
-    danger: Color32::from_rgb(0xD1, 0x24, 0x2F),
-    info: Color32::from_rgb(0x0A, 0x7A, 0xCA),
-    shadow: Color32::from_black_alpha(38),
+    success: Color32::from_rgb(0x24, 0x81, 0xCC),
+    warning: Color32::from_rgb(0xB8, 0x75, 0x00),
+    danger: Color32::from_rgb(0xD9, 0x30, 0x25),
+    info: Color32::from_rgb(0x24, 0x81, 0xCC),
+    shadow: Color32::from_black_alpha(26),
 };
 
 impl ThemeMode {
@@ -235,7 +236,7 @@ fn visuals(p: &Palette) -> Visuals {
     visuals.window_fill = if p.dark {
         rgba(0x1A, 0x1F, 0x29, 232)
     } else {
-        rgba(0xFB, 0xFC, 0xFF, 238)
+        rgba(0xFF, 0xFF, 0xFF, 246)
     };
     visuals.window_stroke = Stroke::new(1.0, p.stroke);
     visuals.window_corner_radius = CornerRadius::same(14);
@@ -337,7 +338,7 @@ pub fn nested_card_frame(p: &Palette) -> egui::Frame {
     let fill = if p.dark {
         rgba(0x19, 0x21, 0x30, 136)
     } else {
-        rgba(0xFF, 0xFF, 0xFF, 118)
+        Color32::WHITE
     };
     egui::Frame::new()
         .fill(fill)
@@ -350,7 +351,7 @@ pub fn modal_frame(p: &Palette) -> egui::Frame {
     let fill = if p.dark {
         rgba(0x1B, 0x20, 0x2A, 240)
     } else {
-        rgba(0xFA, 0xFC, 0xFF, 244)
+        rgba(0xFF, 0xFF, 0xFF, 248)
     };
     egui::Frame::new()
         .fill(fill)

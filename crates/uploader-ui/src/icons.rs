@@ -50,6 +50,7 @@ pub enum Icon {
     EyeOff,
     Layers,
     Edit,
+    Camera,
     Sidebar,
     Chats,
     ChatBubble,
@@ -695,6 +696,16 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
         Icon::CallMissed => {
             line(&[p(0.22, 0.32), p(0.5, 0.66), p(0.78, 0.32)]);
             line(&[p(0.78, 0.56), p(0.78, 0.32), p(0.54, 0.32)]);
+        }
+        Icon::Camera => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.14, 0.32), p(0.86, 0.80)),
+                4.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(&[p(0.32, 0.32), p(0.40, 0.20), p(0.60, 0.20), p(0.68, 0.32)]);
+            painter.circle_stroke(p(0.5, 0.56), r.width() * 0.14, stroke);
         }
     }
 }

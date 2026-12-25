@@ -59,10 +59,10 @@ pub struct InstanceLock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PersistedBackdrop {
     #[default]
-    Acrylic,
-    Mica,
-    TabbedMica,
-    None,
+    AppGlass,
+    /// Legacy values (`"Acrylic"`, `"Mica"`, `"TabbedMica"`, `"None"`) normalize to `AppGlass`.
+    #[serde(other)]
+    Legacy,
 }
 
 /// Persisted non-sensitive UI preferences restored on startup.
@@ -517,7 +517,11 @@ mod tests {
         assert_eq!(parsed.sidebar_width, 340.0);
         assert!(!parsed.inspector_open);
         assert!(parsed.show_joined);
-        assert_eq!(parsed.backdrop, PersistedBackdrop::Acrylic);
+        assert_eq!(parsed.backdrop, PersistedBackdrop::AppGlass);
+
+        let old_acrylic = r#"{"dark":true,"sidebar_open":true,"sidebar_width":322.0,"inspector_open":true,"show_joined":true,"backdrop":"Acrylic"}"#;
+        let parsed_old: UiPrefs = serde_json::from_str(old_acrylic).unwrap();
+        assert_eq!(parsed_old.backdrop, PersistedBackdrop::Legacy);
     }
 
     #[test]

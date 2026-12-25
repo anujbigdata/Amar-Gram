@@ -127,6 +127,54 @@ pub struct AccountInfo {
     pub phone: Option<String>,
 }
 
+/// Decoded square RGBA profile picture for the signed-in user.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountAvatar {
+    pub id: i64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl fmt::Debug for AccountAvatar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountAvatar")
+            .field("id", &self.id)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+/// Trims whitespace and leading `@` then enforces Telegram username format.
+/// Empty input clears the public username (`Ok(String::new())`).
+pub fn normalize_and_validate_username(input: &str) -> Result<String, &'static str> {
+    let trimmed = input.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !(5..=32).contains(&trimmed.len()) {
+        return Err("Username must be 5 to 32 characters (or leave blank to remove)");
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return Err("Username must start with a letter");
+    }
+    if bytes[bytes.len() - 1] == b'_' {
+        return Err("Username cannot end with an underscore");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err("Use only letters, numbers, and underscores");
+    }
+    if trimmed.contains("__") {
+        return Err("Username cannot contain consecutive underscores");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Conversation family shown in the destination list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatKind {
@@ -617,6 +665,9 @@ pub struct EngineSnapshot {
     pub auth: AuthState,
     pub connection: String,
     pub account: Option<AccountInfo>,
+    pub account_avatar: Option<AccountAvatar>,
+    pub profile_updating: bool,
+    pub profile_error: Option<String>,
     pub api_id: i32,
     pub api_hash_set: bool,
     pub chats: Vec<ChatSummary>,
@@ -682,6 +733,9 @@ impl Default for EngineSnapshot {
             auth: AuthState::Connecting,
             connection: "Starting".into(),
             account: None,
+            account_avatar: None,
+            profile_updating: false,
+            profile_error: None,
             api_id: 0,
             api_hash_set: false,
             chats: Vec::new(),
@@ -890,6 +944,12 @@ pub enum EngineCommand {
         password: String,
     },
     Logout,
+    UpdateUsername {
+        username: String,
+    },
+    UploadProfilePhoto {
+        path: PathBuf,
+    },
     RefreshDialogs,
     RefreshContacts,
     RefreshCalls,
@@ -1009,6 +1069,14 @@ impl fmt::Debug for EngineCommand {
                 .field("password", &"<redacted>")
                 .finish(),
             Self::Logout => f.write_str("Logout"),
+            Self::UpdateUsername { username } => f
+                .debug_struct("UpdateUsername")
+                .field("username", username)
+                .finish(),
+            Self::UploadProfilePhoto { path } => f
+                .debug_struct("UploadProfilePhoto")
+                .field("path", path)
+                .finish(),
             Self::RefreshDialogs => f.write_str("RefreshDialogs"),
             Self::RefreshContacts => f.write_str("RefreshContacts"),
             Self::RefreshCalls => f.write_str("RefreshCalls"),
@@ -1212,5 +1280,19 @@ mod tests {
             assert!(!text.contains("my-2fa-password"));
             assert!(text.contains("<redacted>"));
         }
+    }
+
+    #[test]
+    fn username_validation_normalizes_and_checks_rules() {
+        assert_eq!(
+            normalize_and_validate_username("  @alice_1  "),
+            Ok("alice_1".into())
+        );
+        assert_eq!(normalize_and_validate_username("   "), Ok(String::new()));
+        assert!(normalize_and_validate_username("@ab").is_err());
+        assert!(normalize_and_validate_username("@1alice").is_err());
+        assert!(normalize_and_validate_username("@alice_").is_err());
+        assert!(normalize_and_validate_username("@al__ice").is_err());
+        assert!(normalize_and_validate_username("@bad-name").is_err());
     }
 }

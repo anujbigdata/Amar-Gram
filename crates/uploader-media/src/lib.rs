@@ -172,6 +172,15 @@ pub fn is_telegram_photo_mime(mime: &str) -> bool {
     matches!(mime, "image/jpeg" | "image/png" | "image/webp")
 }
 
+/// Prepared profile photo payload for Telegram upload and circular UI preview.
+#[derive(Debug, Clone)]
+pub struct PreparedProfilePhoto {
+    pub jpeg_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Probe a file and, when possible, extract dimensions and a thumbnail.
 ///
 /// Thumbnails are capped at 320 px on the longest edge and at 200 KiB of JPEG
@@ -189,23 +198,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaError> {
                     path: probe.path.clone(),
                     source,
                 })?;
-            let mut reader = ImageReader::new(std::io::BufReader::new(file))
-                .with_guessed_format()
-                .map_err(|source| MediaError::Io {
-                    path: probe.path.clone(),
-                    source,
-                })?;
-            // A small compressed file can describe an enormous bitmap. Refuse
-            // absurd dimensions and cap decoder memory before allocating.
-            let mut limits = Limits::no_limits();
-            limits.max_image_width = Some(4_096);
-            limits.max_image_height = Some(4_096);
-            limits.max_alloc = Some(128 * 1024 * 1024);
-            reader.limits(limits);
-            let decoded = reader.decode().map_err(|source| MediaError::Image {
-                path: probe.path.clone(),
-                source,
-            })?;
+            let decoded = decode_bounded_reader(std::io::BufReader::new(file), &probe.path, 4_096)?;
             let (width, height) = decoded.dimensions();
             image_size = Some((width, height));
             thumbnail = (width > 0 && height > 0).then(|| encode_thumbnail(&decoded, 320, 80));
@@ -222,6 +215,122 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaError> {
         video,
         thumbnail,
     })
+}
+
+/// Validates and decodes a user-selected image file into a square-cropped
+/// Telegram upload JPEG (`<= 800x800`) and a `<= 256x256` RGBA preview buffer.
+pub fn prepare_profile_photo(path: impl AsRef<Path>) -> Result<PreparedProfilePhoto, MediaError> {
+    const MAX_AVATAR_FILE_BYTES: u64 = 25 * 1024 * 1024;
+    let (probe, mut file) = probe_with_file(path)?;
+    if probe.kind != MediaKind::Image || !is_telegram_photo_mime(&probe.mime) {
+        return Err(MediaError::Io {
+            path: probe.path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "choose a PNG, JPEG, or WebP image file",
+            ),
+        });
+    }
+    if probe.size == 0 || probe.size > MAX_AVATAR_FILE_BYTES {
+        return Err(MediaError::Io {
+            path: probe.path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile photo must be non-empty and under 25 MB",
+            ),
+        });
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| MediaError::Io {
+            path: probe.path.clone(),
+            source,
+        })?;
+    let decoded = decode_bounded_reader(std::io::BufReader::new(file), &probe.path, 8_192)?;
+    let square = square_crop(&decoded);
+    let upload_edge = square.width().clamp(1, 800);
+    let upload_img = if square.width() > upload_edge {
+        square.resize_exact(upload_edge, upload_edge, FilterType::Lanczos3)
+    } else {
+        square.clone()
+    };
+    let upload_rgb = upload_img.to_rgb8();
+    let mut jpeg_bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+        .write_image(
+            upload_rgb.as_raw(),
+            upload_rgb.width(),
+            upload_rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|source| MediaError::Image {
+            path: probe.path.clone(),
+            source,
+        })?;
+
+    let (width, height, rgba) = encode_square_rgba(&square, 256);
+    Ok(PreparedProfilePhoto {
+        jpeg_bytes,
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Decodes downloaded Telegram profile photo bytes into bounded square RGBA pixels.
+pub fn decode_avatar_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let decoded = decode_bounded_reader(
+        std::io::Cursor::new(bytes),
+        Path::new("telegram-avatar"),
+        2_048,
+    )
+    .ok()?;
+    let square = square_crop(&decoded);
+    Some(encode_square_rgba(&square, 256))
+}
+
+fn decode_bounded_reader<R: std::io::BufRead + Seek>(
+    reader: R,
+    path: &Path,
+    max_edge: u32,
+) -> Result<image::DynamicImage, MediaError> {
+    let mut reader = ImageReader::new(reader)
+        .with_guessed_format()
+        .map_err(|source| MediaError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut limits = Limits::no_limits();
+    limits.max_image_width = Some(max_edge);
+    limits.max_image_height = Some(max_edge);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(|source| MediaError::Image {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn square_crop(source: &image::DynamicImage) -> image::DynamicImage {
+    let (w, h) = source.dimensions();
+    let side = w.min(h).max(1);
+    let x = w.saturating_sub(side) / 2;
+    let y = h.saturating_sub(side) / 2;
+    source.crop_imm(x, y, side, side)
+}
+
+fn encode_square_rgba(square: &image::DynamicImage, max_edge: u32) -> (u32, u32, Vec<u8>) {
+    let edge = square.width().clamp(1, max_edge);
+    let resized = if square.width() > edge {
+        square.resize_exact(edge, edge, FilterType::Lanczos3)
+    } else {
+        square.clone()
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    (w, h, rgba.into_raw())
 }
 
 /// Parses bounded ISO-BMFF video dimensions and duration from an already-opened
@@ -594,5 +703,19 @@ mod tests {
         assert!(!is_telegram_photo_mime("image/svg+xml"));
         assert!(!is_telegram_photo_mime("image/tiff"));
         assert!(!is_telegram_photo_mime("image/x-icon"));
+    }
+
+    #[test]
+    fn prepares_square_profile_photo_and_decodes_rgba() {
+        let path = temp_image(900, 600);
+        let prepared = prepare_profile_photo(&path).unwrap();
+        assert!(prepared.jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+        assert_eq!(prepared.width, 256);
+        assert_eq!(prepared.height, 256);
+        assert_eq!(prepared.rgba.len(), 256 * 256 * 4);
+        let (w, h, rgba) = decode_avatar_rgba(&prepared.jpeg_bytes).unwrap();
+        assert_eq!((w, h), (256, 256));
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+        let _ = std::fs::remove_file(path);
     }
 }

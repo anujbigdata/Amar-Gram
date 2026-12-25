@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use grammers_client::client::{LoginToken, PasswordToken};
-use grammers_client::media::{Document, Media, Photo};
+use grammers_client::media::{Document, Downloadable, Media, Photo};
 use grammers_client::peer::{Peer, User};
 use grammers_client::session::Session;
 use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::tl;
-use grammers_client::{Client, SenderPool, SignInError};
+use grammers_client::{Client, InvocationError, SenderPool, SignInError};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -27,17 +27,20 @@ use crate::download::{
     sanitize_download_filename,
 };
 use crate::natural;
-use crate::path_safety::{clean_display_text, is_safe_local_path, is_unsafe_invisible_or_bidi};
+use crate::path_safety::{
+    clean_display_text, ensure_existing_no_reparse_path, is_safe_local_path,
+    is_unsafe_invisible_or_bidi,
+};
 use crate::persist::{
     MAX_DOWNLOAD_ITEMS, PersistHandles, is_valid_regular_file, load_downloads,
     load_queue as load_persisted_queue, reconcile_saved_files_blocking, save_downloads, save_queue,
 };
 use crate::session::FileSession;
 use crate::types::{
-    AccountInfo, AuthState, CallDirection, CallSummary, ChatFileFilter, ChatFolder, ChatKind,
-    ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand, EngineSnapshot,
-    FolderIconKind, ItemStatus, NewChatKind, RemoteFileSummary, TopicSummary, UploadItem,
-    UploadMode, now_unix,
+    AccountAvatar, AccountInfo, AuthState, CallDirection, CallSummary, ChatFileFilter, ChatFolder,
+    ChatKind, ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand,
+    EngineSnapshot, FolderIconKind, ItemStatus, NewChatKind, RemoteFileSummary, TopicSummary,
+    UploadItem, UploadMode, normalize_and_validate_username, now_unix,
 };
 use crate::upload::{QueueController, Target, progress_ticker};
 
@@ -674,7 +677,13 @@ impl Engine {
         *self.persist.account_owner.lock() = Some(account.id);
         self.account_switched = clear_previous;
 
-        let self_peer = user.to_ref().await.ok().flatten();
+        let self_peer = match user.to_ref().await {
+            Ok(Some(peer)) => Some(peer),
+            _ => Some(PeerRef {
+                id: user.id(),
+                auth: grammers_session::types::PeerAuth::default(),
+            }),
+        };
         self.self_peer = self_peer;
 
         // Authentication may have changed hands (remote sign-out followed by a
@@ -694,7 +703,9 @@ impl Engine {
         let mut persist_owner = false;
         {
             let mut state = self.state.write();
-            state.account = Some(account);
+            state.account = Some(account.clone());
+            state.profile_updating = false;
+            state.profile_error = None;
             if !same_account_reconnect {
                 state.chats.clear();
                 state.folders.clear();
@@ -721,6 +732,7 @@ impl Engine {
                 state.create_chat_error = None;
             }
             if clear_previous {
+                state.account_avatar = None;
                 state.queue.clear();
                 state.downloads.clear();
                 state.saved_files = Arc::new(HashMap::new());
@@ -739,6 +751,19 @@ impl Engine {
                 // successful sign-in, before it can outlive this session.
                 persist_owner = true;
             }
+        }
+        if let Some(photo) = user.photo() {
+            let need_fetch = self
+                .state
+                .read()
+                .account_avatar
+                .as_ref()
+                .is_none_or(|a| a.id != photo.photo_id);
+            if need_fetch {
+                self.spawn_fetch_self_avatar(account.id, photo.photo_id, photo.dc_id);
+            }
+        } else {
+            self.state.write().account_avatar = None;
         }
         if clear_previous {
             self.persist.saved_catalog.lock().clear();
@@ -1165,6 +1190,8 @@ impl Engine {
                 self.submit_password(password).await;
             }
             EngineCommand::Logout => self.logout().await,
+            EngineCommand::UpdateUsername { username } => self.update_username(username),
+            EngineCommand::UploadProfilePhoto { path } => self.upload_profile_photo(path),
             EngineCommand::RefreshDialogs => {
                 if self.client.is_some() {
                     self.spawn_dialog_refresh();
@@ -1474,19 +1501,30 @@ impl Engine {
         let was_authenticated = self.state.read().auth.is_authenticated();
         self.needs_reconnect = false;
         self.pause_all();
-        // Freeze the file session before deleting it. A background update or a
-        // late force-save must not recreate session.json after sign-out.
+        // Cancel active downloads and disable session persistence immediately so a
+        // busy transfer or slow network socket cannot block or resurrect sign-out.
+        for token in self.download_cancel_tokens.lock().values() {
+            token.cancel();
+        }
+        self.download_cancel_tokens.lock().clear();
         if let Some(session) = &self.session {
             let _ = session.disable();
         }
         let mut remote_error = None;
-        if was_authenticated
-            && let Some(client) = self.client.clone()
-            && let Err(error) = client.sign_out().await
-        {
-            remote_error = Some(format!(
-                "Telegram could not end the remote session: {error}"
-            ));
+        if was_authenticated && let Some(client) = self.client.clone() {
+            match tokio::time::timeout(Duration::from_secs(3), client.sign_out()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    remote_error = Some(format!(
+                        "Telegram could not end the remote session: {error}"
+                    ));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "timed out waiting for remote sign_out; completing local sign-out"
+                    );
+                }
+            }
         }
         self.disconnect();
         self.session = None;
@@ -1505,10 +1543,6 @@ impl Engine {
         self.account_switched = false;
         self.cancel_tokens.lock().clear();
         self.progress.lock().clear();
-        for token in self.download_cancel_tokens.lock().values() {
-            token.cancel();
-        }
-        self.download_cancel_tokens.lock().clear();
         self.download_progress.lock().clear();
         self.remote_media.lock().clear();
         self.target_slot.lock().take();
@@ -1528,6 +1562,9 @@ impl Engine {
             state.auth = AuthState::LoggedOut;
             state.connection = "Online".into();
             state.account = None;
+            state.account_avatar = None;
+            state.profile_updating = false;
+            state.profile_error = None;
             state.chats.clear();
             state.folders.clear();
             state.chats_loading = false;
@@ -1573,6 +1610,289 @@ impl Engine {
         }
         self.persist();
         self.notify();
+    }
+
+    fn spawn_fetch_self_avatar(&self, account_id: i64, photo_id: i64, dc_id: i32) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        tokio::spawn(async move {
+            const MAX_AVATAR_BYTES: usize = 8 * 1024 * 1024;
+            let loc = SelfAvatarDownload { photo_id, dc_id };
+            let mut iter = client.iter_download(&loc);
+            let mut bytes = Vec::new();
+            while let Ok(Some(chunk)) = iter.next().await {
+                if bytes.len().saturating_add(chunk.len()) > MAX_AVATAR_BYTES {
+                    return;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.is_empty() {
+                return;
+            }
+            let Ok(Some((width, height, rgba))) =
+                tokio::task::spawn_blocking(move || uploader_media::decode_avatar_rgba(&bytes))
+                    .await
+            else {
+                return;
+            };
+            let mut state = state.write();
+            if state.auth.is_authenticated()
+                && state.account.as_ref().map(|a| a.id) == Some(account_id)
+            {
+                state.account_avatar = Some(AccountAvatar {
+                    id: photo_id,
+                    width,
+                    height,
+                    rgba: Arc::new(rgba),
+                });
+                drop(state);
+                notifier.notify();
+            }
+        });
+    }
+
+    fn update_username(&mut self, username: String) {
+        let normalized = match normalize_and_validate_username(&username) {
+            Ok(value) => value,
+            Err(message) => {
+                let mut state = self.state.write();
+                state.profile_error = Some(message.into());
+                state.set_notice(message, true);
+                drop(state);
+                self.notify();
+                return;
+            }
+        };
+        let Some(client) = self.client.clone() else {
+            self.state.write().profile_error = Some("Connect to Telegram first".into());
+            self.notify();
+            return;
+        };
+        let (account_id, unchanged, busy, online) = {
+            let state = self.state.read();
+            let account = state.account.as_ref();
+            let cur = account.and_then(|a| a.username.as_deref()).unwrap_or("");
+            (
+                account.map(|a| a.id),
+                cur.eq_ignore_ascii_case(&normalized) && cur == normalized,
+                state.profile_updating,
+                state.network_online,
+            )
+        };
+        let Some(account_id) = account_id else {
+            return;
+        };
+        if busy {
+            return;
+        }
+        if unchanged {
+            let mut state = self.state.write();
+            state.profile_error = None;
+            state.set_notice("Username unchanged", false);
+            drop(state);
+            self.notify();
+            return;
+        }
+        if !online {
+            let mut state = self.state.write();
+            state.profile_error =
+                Some("You are offline. Reconnect to update your username.".into());
+            drop(state);
+            self.notify();
+            return;
+        }
+
+        {
+            let mut state = self.state.write();
+            state.profile_updating = true;
+            state.profile_error = None;
+        }
+        self.notify();
+
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        tokio::spawn(async move {
+            let res = client
+                .invoke(&tl::functions::account::UpdateUsername {
+                    username: normalized.clone(),
+                })
+                .await;
+            let mut state = state.write();
+            if !state.auth.is_authenticated()
+                || state.account.as_ref().map(|a| a.id) != Some(account_id)
+            {
+                return;
+            }
+            state.profile_updating = false;
+            match res {
+                Ok(raw_user) => {
+                    let user = User::from_raw(&client, raw_user);
+                    let mut updated = account_from_user(&user);
+                    if updated.username.is_none() && !normalized.is_empty() {
+                        updated.username = Some(normalized.clone());
+                    }
+                    state.account = Some(updated);
+                    state.profile_error = None;
+                    state.set_notice(
+                        if normalized.is_empty() {
+                            "Username removed"
+                        } else {
+                            "Username updated"
+                        },
+                        false,
+                    );
+                }
+                Err(InvocationError::Rpc(rpc)) if rpc.name == "USERNAME_NOT_MODIFIED" => {
+                    if let Some(account) = state.account.as_mut() {
+                        account.username = (!normalized.is_empty()).then_some(normalized);
+                    }
+                    state.profile_error = None;
+                }
+                Err(error) => {
+                    let message = friendly_profile_rpc_error(&error, "Could not update username");
+                    state.profile_error = Some(message.clone());
+                    state.set_notice(message, true);
+                }
+            }
+            drop(state);
+            notifier.notify();
+        });
+    }
+
+    fn upload_profile_photo(&mut self, path: PathBuf) {
+        if ensure_existing_no_reparse_path(&path).is_err() {
+            let mut state = self.state.write();
+            state.profile_error = Some("Choose a regular local image file".into());
+            state.set_notice("Choose a regular local image file", true);
+            drop(state);
+            self.notify();
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.state.write().profile_error = Some("Connect to Telegram first".into());
+            self.notify();
+            return;
+        };
+        let (account_id, busy, online) = {
+            let state = self.state.read();
+            (
+                state.account.as_ref().map(|a| a.id),
+                state.profile_updating,
+                state.network_online,
+            )
+        };
+        let Some(account_id) = account_id else {
+            return;
+        };
+        if busy {
+            return;
+        }
+        if !online {
+            self.state.write().profile_error =
+                Some("You are offline. Reconnect to change your profile photo.".into());
+            self.notify();
+            return;
+        }
+
+        {
+            let mut state = self.state.write();
+            state.profile_updating = true;
+            state.profile_error = None;
+        }
+        self.notify();
+
+        let state = Arc::clone(&self.state);
+        let notifier = Arc::clone(&self.notifier);
+        tokio::spawn(async move {
+            let prep =
+                tokio::task::spawn_blocking(move || uploader_media::prepare_profile_photo(&path))
+                    .await;
+            let prepared = match prep {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(error)) => {
+                    let mut state = state.write();
+                    if state.account.as_ref().map(|a| a.id) == Some(account_id) {
+                        state.profile_updating = false;
+                        state.profile_error = Some(error.to_string());
+                        state.set_notice("Could not read that image", true);
+                        drop(state);
+                        notifier.notify();
+                    }
+                    return;
+                }
+                Err(_) => {
+                    let mut state = state.write();
+                    if state.account.as_ref().map(|a| a.id) == Some(account_id) {
+                        state.profile_updating = false;
+                        state.profile_error = Some("Could not decode image".into());
+                        drop(state);
+                        notifier.notify();
+                    }
+                    return;
+                }
+            };
+
+            let mut cursor = std::io::Cursor::new(&prepared.jpeg_bytes);
+            let uploaded = match client
+                .upload_stream(&mut cursor, prepared.jpeg_bytes.len(), "profile.jpg".into())
+                .await
+            {
+                Ok(uploaded) => uploaded,
+                Err(error) => {
+                    let mut state = state.write();
+                    if state.account.as_ref().map(|a| a.id) == Some(account_id) {
+                        state.profile_updating = false;
+                        let msg = format!("Could not upload photo: {error}");
+                        state.profile_error = Some(msg.clone());
+                        state.set_notice(msg, true);
+                        drop(state);
+                        notifier.notify();
+                    }
+                    return;
+                }
+            };
+
+            let res = client
+                .invoke(&tl::functions::photos::UploadProfilePhoto {
+                    fallback: false,
+                    bot: None,
+                    file: Some(uploaded.raw),
+                    video: None,
+                    video_start_ts: None,
+                    video_emoji_markup: None,
+                })
+                .await;
+
+            let mut state = state.write();
+            if !state.auth.is_authenticated()
+                || state.account.as_ref().map(|a| a.id) != Some(account_id)
+            {
+                return;
+            }
+            state.profile_updating = false;
+            match res {
+                Ok(tl::enums::photos::Photo::Photo(photo)) => {
+                    state.account_avatar = Some(AccountAvatar {
+                        id: photo.photo.id(),
+                        width: prepared.width,
+                        height: prepared.height,
+                        rgba: Arc::new(prepared.rgba),
+                    });
+                    state.profile_error = None;
+                    state.set_notice("Profile photo updated", false);
+                }
+                Err(error) => {
+                    let msg = friendly_profile_rpc_error(&error, "Could not update profile photo");
+                    state.profile_error = Some(msg.clone());
+                    state.set_notice(msg, true);
+                }
+            }
+            drop(state);
+            notifier.notify();
+        });
     }
 
     fn resolve_peer_ref(&self, chat_id: i64) -> Option<PeerRef> {
@@ -2226,7 +2546,7 @@ impl Engine {
             if added > 0 && already_saved_count > 0 {
                 state.set_notice(
                     format!(
-                        "Queued {added} file{} · skipped {already_saved_count} already downloaded",
+                        "Queued {added} file{} Ã‚Â· skipped {already_saved_count} already downloaded",
                         plural(added)
                     ),
                     false,
@@ -2464,14 +2784,14 @@ impl Engine {
             recalculate_totals(&mut state);
             let msg = if queue_full {
                 format!(
-                    "Added {added} file{} · queue reached {MAX_QUEUE_ITEMS}-file limit",
+                    "Added {added} file{} Ã‚Â· queue reached {MAX_QUEUE_ITEMS}-file limit",
                     plural(added)
                 )
             } else {
                 match skipped {
                     0 => format!("Added {added} file{} to the queue", plural(added)),
                     _ => format!(
-                        "Added {added} file{} · skipped {skipped} empty or oversized file{}",
+                        "Added {added} file{} Ã‚Â· skipped {skipped} empty or oversized file{}",
                         plural(added),
                         plural(skipped)
                     ),
@@ -4473,6 +4793,55 @@ fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
+struct SelfAvatarDownload {
+    photo_id: i64,
+    dc_id: i32,
+}
+
+impl Downloadable for SelfAvatarDownload {
+    fn to_raw_input_location(&self) -> Option<tl::enums::InputFileLocation> {
+        Some(tl::enums::InputFileLocation::InputPeerPhotoFileLocation(
+            tl::types::InputPeerPhotoFileLocation {
+                big: true,
+                peer: tl::enums::InputPeer::PeerSelf,
+                photo_id: self.photo_id,
+            },
+        ))
+    }
+
+    fn dc_id(&self) -> Option<i32> {
+        (self.dc_id > 0).then_some(self.dc_id)
+    }
+}
+
+fn friendly_profile_rpc_error(error: &InvocationError, fallback: &str) -> String {
+    match error {
+        InvocationError::Rpc(rpc) => map_profile_rpc_code(&rpc.name, rpc.value, fallback),
+        other => format!("{fallback}: {other}"),
+    }
+}
+
+fn map_profile_rpc_code(name: &str, value: Option<u32>, fallback: &str) -> String {
+    match name {
+        "USERNAME_OCCUPIED" => "That username is already taken.".into(),
+        "USERNAME_INVALID" => "Username must be 5 to 32 letters, numbers, or underscores.".into(),
+        "USERNAME_PURCHASE_AVAILABLE" => {
+            "That username is reserved on Fragment and cannot be claimed here.".into()
+        }
+        "PHOTO_EXT_INVALID" | "IMAGE_PROCESS_FAILED" => {
+            "Telegram rejected that photo format. Choose another PNG or JPEG image.".into()
+        }
+        "PHOTO_INVALID" | "PHOTO_CROP_SIZE_SMALL" => {
+            "Photo is too small or invalid. Choose a larger image.".into()
+        }
+        "FLOOD_WAIT" => match value {
+            Some(secs) => format!("Too many profile changes. Wait {secs}s and try again."),
+            None => "Too many profile changes. Please wait a moment and try again.".into(),
+        },
+        _ => format!("{fallback}: {name}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4483,6 +4852,14 @@ mod tests {
     fn pluralizes_correctly() {
         assert_eq!(format!("1 file{}", plural(1)), "1 file");
         assert_eq!(format!("2 file{}", plural(2)), "2 files");
+    }
+
+    #[test]
+    fn profile_rpc_errors_map_to_user_messages() {
+        assert!(
+            map_profile_rpc_code("USERNAME_OCCUPIED", None, "fallback").contains("already taken")
+        );
+        assert!(map_profile_rpc_code("FLOOD_WAIT", Some(15), "fallback").contains("15s"));
     }
 
     #[test]

@@ -5,31 +5,22 @@
 
 use raw_window_handle::HasWindowHandle;
 
-/// Windows 11 DWM system backdrop mode applied behind translucent GPU surfaces.
+/// Windows 11 DWM backdrop mode used behind the app-rendered Liquid Glass surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WinBackdrop {
-    /// Windows 11 Desktop Acrylic (translucent blurred desktop backdrop).
+    /// App-rendered Liquid Glass without Windows DWM Acrylic/Mica bleed-through.
     #[default]
-    Acrylic,
-    /// Windows 11 Mica material (wallpaper-tinted opaque-ish material).
-    Mica,
-    /// Windows 11 Tabbed Mica (higher-contrast wallpaper tint).
-    TabbedMica,
-    /// Disable DWM system backdrop (uses app-rendered Liquid Glass alone).
-    None,
+    AppGlass,
 }
 
 impl WinBackdrop {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Acrylic => "Acrylic",
-            Self::Mica => "Mica",
-            Self::TabbedMica => "Mica Alt",
-            Self::None => "App Glass",
+            Self::AppGlass => "App Glass",
         }
     }
 
-    pub const ALL: [Self; 4] = [Self::Acrylic, Self::Mica, Self::TabbedMica, Self::None];
+    pub const ALL: [Self; 1] = [Self::AppGlass];
 }
 
 /// Apply Windows 11 DWM glass margins, dark/light immersive titlebar mode,
@@ -59,11 +50,10 @@ mod win_impl {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-        DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT,
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
-        DwmSetWindowAttribute,
+        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMWA_CAPTION_COLOR,
+        DWMWA_COLOR_DEFAULT, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     };
     use windows::Win32::UI::Controls::MARGINS;
 
@@ -71,25 +61,16 @@ mod win_impl {
 
     pub(super) fn backdrop_type(backdrop: WinBackdrop) -> DWM_SYSTEMBACKDROP_TYPE {
         match backdrop {
-            WinBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
-            WinBackdrop::Mica => DWMSBT_MAINWINDOW,
-            WinBackdrop::TabbedMica => DWMSBT_TABBEDWINDOW,
-            WinBackdrop::None => DWMSBT_NONE,
+            WinBackdrop::AppGlass => DWMSBT_NONE,
         }
     }
 
     /// Windows COLORREF (`0x00BBGGRR`) for the title bar caption surface.
-    /// In Dark mode we keep `DWMWA_COLOR_DEFAULT` so DWM Acrylic/Mica paints the
-    /// caption naturally; in Light mode we apply a frosted light tint (`#EBF1F8`)
-    /// so dark titlebar glyphs never sit on a dark OS-theme Acrylic caption.
-    pub(super) fn caption_color_ref(dark_mode: bool, backdrop: WinBackdrop) -> u32 {
+    pub(super) fn caption_color_ref(dark_mode: bool, _backdrop: WinBackdrop) -> u32 {
         if dark_mode {
-            match backdrop {
-                WinBackdrop::None => 0x0020_1713, // #131720
-                _ => DWMWA_COLOR_DEFAULT,
-            }
+            0x0020_1713 // #131720
         } else {
-            0x00F8_F1EB // #EBF1F8
+            0x00F3_F1F1 // #F1F1F3
         }
     }
 
@@ -118,17 +99,11 @@ mod win_impl {
         };
 
         let margins = match backdrop {
-            WinBackdrop::None => MARGINS {
+            WinBackdrop::AppGlass => MARGINS {
                 cxLeftWidth: 0,
                 cxRightWidth: 0,
                 cyTopHeight: 0,
                 cyBottomHeight: 0,
-            },
-            _ => MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
             },
         };
 
@@ -207,29 +182,14 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn dwm_constants_map_cleanly() {
-        use windows::Win32::Graphics::Dwm::{
-            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
-            DWMWA_COLOR_DEFAULT,
-        };
-        assert_eq!(
-            win_impl::backdrop_type(WinBackdrop::Acrylic),
-            DWMSBT_TRANSIENTWINDOW
-        );
-        assert_eq!(
-            win_impl::backdrop_type(WinBackdrop::Mica),
-            DWMSBT_MAINWINDOW
-        );
-        assert_eq!(
-            win_impl::backdrop_type(WinBackdrop::TabbedMica),
-            DWMSBT_TABBEDWINDOW
-        );
-        assert_eq!(win_impl::backdrop_type(WinBackdrop::None), DWMSBT_NONE);
-        assert_eq!(
-            win_impl::caption_color_ref(true, WinBackdrop::Acrylic),
+        use windows::Win32::Graphics::Dwm::{DWMSBT_NONE, DWMWA_COLOR_DEFAULT};
+        assert_eq!(win_impl::backdrop_type(WinBackdrop::AppGlass), DWMSBT_NONE);
+        assert_ne!(
+            win_impl::caption_color_ref(true, WinBackdrop::AppGlass),
             DWMWA_COLOR_DEFAULT
         );
         assert_ne!(
-            win_impl::caption_color_ref(false, WinBackdrop::Acrylic),
+            win_impl::caption_color_ref(false, WinBackdrop::AppGlass),
             DWMWA_COLOR_DEFAULT
         );
         assert_eq!(win_impl::text_color_ref(true), DWMWA_COLOR_DEFAULT);
@@ -238,7 +198,7 @@ mod tests {
 
     #[test]
     fn unavailable_window_handle_returns_error_on_windows() {
-        let res = apply_window_glass(&DummyNoWindow, true, WinBackdrop::Acrylic);
+        let res = apply_window_glass(&DummyNoWindow, true, WinBackdrop::AppGlass);
         #[cfg(target_os = "windows")]
         assert!(res.is_err());
         #[cfg(not(target_os = "windows"))]

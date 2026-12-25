@@ -553,7 +553,7 @@ pub fn pill_search_input_id(
     let well_fill = if p.dark {
         Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x1A, 138)
     } else {
-        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 96)
+        Color32::from_rgb(0xF1, 0xF1, 0xF3)
     };
     ui.painter().rect_filled(outer_rect, radius, well_fill);
 
@@ -785,7 +785,15 @@ pub fn chip(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
         sel_t,
     );
     let fill = motion::lerp_color(
-        motion::lerp_color(Color32::TRANSPARENT, p.card_hover, hover_t),
+        motion::lerp_color(
+            if p.dark {
+                Color32::TRANSPARENT
+            } else {
+                Color32::from_rgb(0xF1, 0xF1, 0xF3)
+            },
+            p.card_hover,
+            hover_t,
+        ),
         p.accent_soft,
         sel_t,
     );
@@ -794,7 +802,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> Response {
     if fill.a() > 0 {
         painter.rect_filled(draw_rect, CornerRadius::same(14), fill);
     }
-    if sel_t > 0.02 {
+    if sel_t > 0.02 && p.dark {
         painter.rect_stroke(
             draw_rect,
             CornerRadius::same(14),
@@ -849,12 +857,12 @@ pub fn segmented<T: Copy + PartialEq>(
         vec2(segment_w, rect.height()),
     )
     .shrink(3.0);
-    let pill_fill = if p.dark { p.card_hover } else { p.card };
+    let pill_fill = if p.dark { p.card_hover } else { Color32::WHITE };
     painter.rect_filled(pill_rect, CornerRadius::same(6), pill_fill);
     painter.rect_stroke(
         pill_rect,
         CornerRadius::same(6),
-        Stroke::new(1.0, p.stroke_strong),
+        Stroke::new(1.0, p.stroke),
         StrokeKind::Inside,
     );
     theme::paint_top_specular(painter, pill_rect, 6.0, p.highlight);
@@ -973,9 +981,10 @@ fn progress_draw(
 }
 
 pub fn toggle_switch(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
     if response.clicked() {
         *on = !*on;
+        response.mark_changed();
     }
     let ctx = ui.ctx();
     let target = if *on { 1.0 } else { 0.0 };
@@ -996,9 +1005,14 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
     );
 
     let painter = ui.painter();
-    let track = motion::lerp_color(p.input, p.accent, t);
+    let off_track = if p.dark {
+        p.input
+    } else {
+        Color32::from_rgb(0xDC, 0xDF, 0xE6)
+    };
+    let track = motion::lerp_color(off_track, p.accent, t);
     painter.rect_filled(rect, CornerRadius::same(11), track);
-    if t < 0.95 {
+    if t < 0.95 && p.dark {
         painter.rect_stroke(
             rect,
             CornerRadius::same(11),
@@ -1009,13 +1023,53 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
 
     let x = motion::lerp(rect.left() + 11.0, rect.right() - 11.0, t);
     let knob_radius = 8.0 - 0.5 * press_t;
-    let knob_color = motion::lerp_color(p.muted, Color32::WHITE, t);
+    let knob_color = if p.dark {
+        motion::lerp_color(p.muted, Color32::WHITE, t)
+    } else {
+        Color32::WHITE
+    };
     // Subtle iOS-like stretch width on press
     let knob_w = knob_radius * 2.0 + 3.0 * press_t;
     let knob_rect =
         egui::Rect::from_center_size(pos2(x, rect.center().y), vec2(knob_w, knob_radius * 2.0));
     painter.rect_filled(knob_rect, CornerRadius::same(8), knob_color);
     response
+}
+
+/// Draws a circular avatar image using a textured triangle fan + subtle rim stroke.
+pub fn paint_avatar_texture(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    texture_id: egui::TextureId,
+    dark: bool,
+) {
+    const SEGMENTS: usize = 48;
+    let r = size * 0.5;
+    let mut mesh = egui::Mesh::with_texture(texture_id);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: pos2(0.5, 0.5),
+        color: Color32::WHITE,
+    });
+    for i in 0..=SEGMENTS {
+        let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let (sin_a, cos_a) = angle.sin_cos();
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pos2(center.x + r * cos_a, center.y + r * sin_a),
+            uv: pos2(0.5 + 0.5 * cos_a, 0.5 + 0.5 * sin_a),
+            color: Color32::WHITE,
+        });
+    }
+    for i in 1..=SEGMENTS as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.circle_stroke(
+        center,
+        r - 0.5,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { 46 } else { 80 })),
+    );
 }
 
 pub fn avatar(ui: &mut Ui, p: &Palette, title: &str, size: f32) {
@@ -1030,14 +1084,25 @@ pub fn paint_avatar(
     size: f32,
     title: &str,
 ) {
-    let palette = [
-        Color32::from_rgb(0x2B, 0x95, 0xEC),
-        Color32::from_rgb(0x6D, 0x72, 0xE6),
-        Color32::from_rgb(0x29, 0xBA, 0x6E),
-        Color32::from_rgb(0xE0, 0x8A, 0x35),
-        Color32::from_rgb(0xD6, 0x5B, 0x96),
-        Color32::from_rgb(0x30, 0xB2, 0xAE),
-    ];
+    let palette = if p.dark {
+        [
+            Color32::from_rgb(0x2B, 0x95, 0xEC),
+            Color32::from_rgb(0x6D, 0x72, 0xE6),
+            Color32::from_rgb(0x29, 0xBA, 0x6E),
+            Color32::from_rgb(0xE0, 0x8A, 0x35),
+            Color32::from_rgb(0xD6, 0x5B, 0x96),
+            Color32::from_rgb(0x30, 0xB2, 0xAE),
+        ]
+    } else {
+        [
+            Color32::from_rgb(0x2B, 0x95, 0xEC),
+            Color32::from_rgb(0x5E, 0x6A, 0xDF),
+            Color32::from_rgb(0x23, 0xA6, 0xD5),
+            Color32::from_rgb(0xE0, 0x8A, 0x35),
+            Color32::from_rgb(0xD6, 0x5B, 0x96),
+            Color32::from_rgb(0x7B, 0x61, 0xFF),
+        ]
+    };
     let hash = title.bytes().fold(0u32, |acc, byte| {
         acc.wrapping_mul(31).wrapping_add(byte as u32)
     });
@@ -1092,5 +1157,51 @@ mod tests {
         assert_eq!(initials("All Chats"), "AC");
         assert_eq!(initials("Amar"), "A");
         assert_eq!(initials("   "), "?");
+    }
+
+    #[test]
+    fn toggle_switch_marks_changed_on_click() {
+        let ctx = egui::Context::default();
+        let p = theme::ThemeMode::Light.palette();
+        let mut on = false;
+        let mut switch_center = egui::Pos2::ZERO;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let resp = toggle_switch(ui, p, &mut on);
+            switch_center = resp.rect.center();
+            assert!(!resp.changed());
+        });
+        out.textures_delta.clear();
+
+        let mut press = egui::RawInput::default();
+        press.events.push(egui::Event::PointerMoved(switch_center));
+        press.events.push(egui::Event::PointerButton {
+            pos: switch_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(press, |ui| {
+            let _ = toggle_switch(ui, p, &mut on);
+        });
+        out.textures_delta.clear();
+
+        let mut release = egui::RawInput::default();
+        release
+            .events
+            .push(egui::Event::PointerMoved(switch_center));
+        release.events.push(egui::Event::PointerButton {
+            pos: switch_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut changed = false;
+        let mut out = ctx.run_ui(release, |ui| {
+            let resp = toggle_switch(ui, p, &mut on);
+            changed = resp.changed();
+        });
+        out.textures_delta.clear();
+        assert!(changed);
+        assert!(on);
     }
 }

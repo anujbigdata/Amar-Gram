@@ -12,11 +12,10 @@ use egui::{
     Stroke, StrokeKind, TextEdit, TextStyle, Vec2, pos2, vec2,
 };
 use uploader_engine::{
-    AppPaths, AudioFormat, AuthState, CallDirection, CallSummary, ChatFileFilter, ChatKind,
-    ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand, EngineHandle,
-    EngineSnapshot, ImageFormat, ItemStatus, NewChatKind, ParseMode, PersistedBackdrop,
-    RemoteFileSummary, UiPrefs, UploadItem, UploadMode, VideoFormat, format_bytes, format_eta,
-    format_speed, now_unix, read_json, write_json_atomic,
+    AppPaths, AudioFormat, AuthState, ChatFileFilter, ChatKind, ChatSummary, ContactSummary,
+    DownloadItem, DownloadStatus, EngineCommand, EngineHandle, EngineSnapshot, ImageFormat,
+    ItemStatus, NewChatKind, ParseMode, PersistedBackdrop, RemoteFileSummary, UiPrefs, UploadItem,
+    UploadMode, VideoFormat, format_bytes, format_eta, format_speed, read_json, write_json_atomic,
 };
 use uploader_win_glass::WinBackdrop;
 
@@ -45,29 +44,34 @@ enum ChatFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
     Contacts,
-    Calls,
     Messages,
     Settings,
+    Profile,
 }
 
 impl SidebarTab {
-    const ALL: [Self; 4] = [Self::Contacts, Self::Calls, Self::Messages, Self::Settings];
+    const ALL: [Self; 4] = [
+        Self::Contacts,
+        Self::Messages,
+        Self::Settings,
+        Self::Profile,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Contacts => "Contacts",
-            Self::Calls => "Calls",
             Self::Messages => "Messages",
             Self::Settings => "Settings",
+            Self::Profile => "Profile",
         }
     }
 
     fn icon(self) -> Icon {
         match self {
             Self::Contacts => Icon::Contact,
-            Self::Calls => Icon::Call,
             Self::Messages => Icon::Chats,
             Self::Settings => Icon::Settings,
+            Self::Profile => Icon::User,
         }
     }
 }
@@ -180,6 +184,12 @@ pub struct UploaderApp {
     last_dir: Option<PathBuf>,
     paths: AppPaths,
     show_api_hash: bool,
+
+    avatar_texture: Option<(i64, egui::TextureHandle)>,
+    editing_username: bool,
+    username_draft: String,
+    username_local_error: Option<String>,
+    username_submit_pending: bool,
 }
 
 /// Theme used for the first frame. `AMARGRAM_THEME` lets QA and the screenshot
@@ -285,6 +295,11 @@ impl UploaderApp {
             last_dir: None,
             paths,
             show_api_hash: false,
+            avatar_texture: None,
+            editing_username: false,
+            username_draft: String::new(),
+            username_local_error: None,
+            username_submit_pending: false,
         };
         app.caption_draft = app.snapshot.settings.caption.clone();
         app.last_auth = Some(app.snapshot.auth.clone());
@@ -437,20 +452,10 @@ impl UploaderApp {
                 status_text: "Last seen recently".into(),
             },
         ];
-        self.snapshot.calls = vec![CallSummary {
-            message_id: 901,
-            peer_id: 1001,
-            peer_name: "Ada Lovelace".into(),
-            username: Some("ada_dev".into()),
-            video: true,
-            direction: CallDirection::Outgoing,
-            duration_secs: Some(265),
-            date_unix: now_unix() as i64 - 1800,
-        }];
 
         if std::env::var_os("AMARGRAM_QA_PREVIEW_SAMPLES").is_some() {
             use std::collections::HashMap;
-            use uploader_engine::MediaKind;
+            use uploader_engine::{MediaKind, now_unix};
             let dl_dir = self.snapshot.download_dir.clone();
             let saved_video = dl_dir.join("01_Course_Intro.mp4");
             let mut saved_map = HashMap::new();
@@ -578,6 +583,14 @@ impl UploaderApp {
             self.workspace_tab = next_tab;
             self.last_workspace_tab = next_tab;
         }
+        if let Some(stab) = std::env::var("AMARGRAM_QA_SIDEBAR_TAB").ok().as_deref() {
+            self.sidebar_tab = match stab {
+                "contacts" => SidebarTab::Contacts,
+                "settings" => SidebarTab::Settings,
+                "profile" => SidebarTab::Profile,
+                _ => SidebarTab::Messages,
+            };
+        }
     }
 
     fn sync(&mut self, ctx: &egui::Context) {
@@ -632,10 +645,24 @@ impl UploaderApp {
                 self.global_search_dispatched = true;
                 self.last_dir = None;
                 self.last_loaded_files_key = None;
+                self.editing_username = false;
+                self.username_draft.clear();
+                self.username_local_error = None;
+                self.username_submit_pending = false;
+                if !next.auth.is_authenticated() {
+                    self.avatar_texture = None;
+                    self.sidebar_tab = SidebarTab::Messages;
+                }
             }
             self.form_error = None;
             self.last_auth = Some(next.auth.clone());
             self.last_account_id = next_account_id;
+        }
+        if self.username_submit_pending && !next.profile_updating {
+            self.username_submit_pending = false;
+            if next.profile_error.is_none() {
+                self.editing_username = false;
+            }
         }
         if let Some(folder_id) = self.selected_folder
             && !next.folders.iter().any(|f| f.id == folder_id)
@@ -783,6 +810,63 @@ impl UploaderApp {
         }
         if let Some(path) = dialog.pick_folder() {
             self.send(EngineCommand::SetDownloadDir { path });
+        }
+    }
+
+    fn pick_profile_photo(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Choose profile photo")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
+        if let Some(directory) = &self.last_dir {
+            dialog = dialog.set_directory(directory);
+        }
+        if let Some(path) = dialog.pick_file() {
+            if let Some(parent) = path.parent() {
+                self.last_dir = Some(parent.to_path_buf());
+            }
+            self.send(EngineCommand::UploadProfilePhoto { path });
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn sync_avatar_texture(&mut self, ctx: &egui::Context) {
+        let Some(avatar) = self.snapshot.account_avatar.as_ref() else {
+            self.avatar_texture = None;
+            return;
+        };
+        if self
+            .avatar_texture
+            .as_ref()
+            .is_some_and(|(id, _)| *id == avatar.id)
+        {
+            return;
+        }
+        let w = usize::try_from(avatar.width).unwrap_or(0);
+        let h = usize::try_from(avatar.height).unwrap_or(0);
+        if w == 0 || h == 0 || avatar.rgba.len() != w * h * 4 {
+            return;
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &avatar.rgba);
+        let handle = ctx.load_texture(
+            format!("account-avatar-{}", avatar.id),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.avatar_texture = Some((avatar.id, handle));
+    }
+
+    fn paint_account_avatar(
+        &self,
+        painter: &egui::Painter,
+        p: &Palette,
+        center: egui::Pos2,
+        size: f32,
+        name: &str,
+    ) {
+        if let Some((_, handle)) = &self.avatar_texture {
+            widgets::paint_avatar_texture(painter, center, size, handle.id(), p.dark);
+        } else {
+            widgets::paint_avatar(painter, p, center, size, name);
         }
     }
 
@@ -1055,6 +1139,7 @@ impl eframe::App for UploaderApp {
         }
 
         self.update_theme_transition(&ctx);
+        self.sync_avatar_texture(&ctx);
         let glass_authenticated = self.snapshot.auth.is_authenticated();
         let glass_theme = if self.palette.dark {
             ThemeMode::Dark
@@ -1136,7 +1221,7 @@ impl UploaderApp {
                             let card_fill = if p.dark {
                                 Color32::from_rgba_unmultiplied(0x2B, 0x31, 0x37, 150)
                             } else {
-                                Color32::from_rgba_unmultiplied(0xF6, 0xF8, 0xFA, 185)
+                                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 236)
                             };
                             let card_frame = Frame::new()
                                 .fill(card_fill)
@@ -1207,7 +1292,7 @@ impl UploaderApp {
         };
         let hero_bg = motion::lerp_color(
             Color32::from_rgb(0x0D, 0x10, 0x15),
-            Color32::from_rgb(0xF6, 0xF7, 0xFA),
+            Color32::from_rgb(0xF1, 0xF1, 0xF3),
             self.last_theme_t,
         );
         ui.painter().rect_filled(rect, radius, hero_bg);
@@ -1853,61 +1938,6 @@ fn logo(ui: &mut egui::Ui, p: &Palette, size: f32) {
     );
 }
 
-fn connection_chip(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    connection: &str,
-    auth: AuthState,
-    network_online: bool,
-    auto_paused: bool,
-    actively_transferring: bool,
-) {
-    let (color, label, pulse) = if !network_online {
-        (p.danger, "Offline".to_string(), false)
-    } else if auto_paused && auth.is_authenticated() {
-        (p.warning, "Resuming".to_string(), true)
-    } else if actively_transferring {
-        (p.accent, "Active".to_string(), true)
-    } else if auth.is_authenticated() {
-        (p.success, "Connected".to_string(), false)
-    } else if matches!(auth, AuthState::Connecting) {
-        (p.warning, "Connecting".to_string(), true)
-    } else if matches!(auth, AuthState::NeedsCredentials) {
-        (p.warning, "Setup".to_string(), false)
-    } else {
-        (p.danger, connection.to_string(), false)
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label, theme::semibold(11.0), p.muted);
-    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 24.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(12), p.card);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0, p.stroke),
-        StrokeKind::Inside,
-    );
-    let dot_center = pos2(rect.left() + 11.0, rect.center().y);
-    if pulse {
-        let time = ui.input(|i| i.time) as f32;
-        let ring = (time * 1.4).fract().clamp(0.0, 1.0);
-        ui.painter().circle_filled(
-            dot_center,
-            3.5 + ring * 4.5,
-            motion::with_alpha(color, (1.0 - ring) * 0.35),
-        );
-        ui.ctx().request_repaint();
-    }
-    ui.painter().circle_filled(dot_center, 3.5, color);
-    ui.painter().galley(
-        pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        p.muted,
-    );
-}
-
 fn hero_feature(ui: &mut egui::Ui, p: &Palette, icon: Icon, title: &str, body: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 11.0;
@@ -2026,21 +2056,7 @@ impl UploaderApp {
                 muted: false,
             });
         }
-        self.snapshot
-            .calls
-            .iter()
-            .find(|call| call.peer_id == id)
-            .map(|call| ChatSummary {
-                id: call.peer_id,
-                title: call.peer_name.clone(),
-                username: call.username.clone(),
-                kind: ChatKind::User,
-                forum: false,
-                created_by_me: false,
-                archived: false,
-                unread_count: 0,
-                muted: false,
-            })
+        None
     }
 
     fn toggle_inspector_responsive(&mut self, available_w: f32, show_inspector: bool) {
@@ -2148,7 +2164,7 @@ impl UploaderApp {
             .fill(if p.dark {
                 Color32::from_rgba_unmultiplied(0x09, 0x0D, 0x16, 110)
             } else {
-                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 52)
+                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 224)
             })
             .inner_margin(Margin::symmetric(6, 12));
 
@@ -2158,73 +2174,7 @@ impl UploaderApp {
             .show_separator_line(false)
             .frame(rail_frame)
             .show(ui, |ui| {
-                let avatar_cutout = if p.dark {
-                    Color32::from_rgb(0x0E, 0x14, 0x20)
-                } else {
-                    Color32::from_rgb(0xE8, 0xEE, 0xF5)
-                };
                 ui.vertical_centered(|ui| {
-                    // Top account avatar button -> quick jump to Settings tab
-                    let account_name = self
-                        .snapshot
-                        .account
-                        .as_ref()
-                        .map(|a| a.name.clone())
-                        .unwrap_or_else(|| "Amar Gram".into());
-                    let (avatar_rect, avatar_resp) =
-                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-                    let avatar_hover = motion::transition_bool(
-                        ui.ctx(),
-                        avatar_resp.id.with("hover"),
-                        avatar_resp.hovered(),
-                        0.12,
-                        Curve::EaseOutStrong,
-                    );
-                    if avatar_hover > 0.01 {
-                        ui.painter().circle_stroke(
-                            avatar_rect.center(),
-                            21.5,
-                            Stroke::new(1.5, motion::with_alpha(p.accent, 0.7 * avatar_hover)),
-                        );
-                    }
-                    widgets::paint_avatar(
-                        ui.painter(),
-                        p,
-                        avatar_rect.center(),
-                        36.0,
-                        &account_name,
-                    );
-                    let status_dot = if !self.snapshot.network_online {
-                        p.danger
-                    } else if self.snapshot.auto_paused {
-                        p.warning
-                    } else {
-                        p.success
-                    };
-                    let dot_center = pos2(avatar_rect.right() - 6.0, avatar_rect.bottom() - 6.0);
-                    ui.painter().circle_filled(dot_center, 5.2, avatar_cutout);
-                    ui.painter().circle_filled(dot_center, 3.6, status_dot);
-                    if avatar_resp
-                        .on_hover_text(format!("{account_name} · Open settings"))
-                        .clicked()
-                    {
-                        self.sidebar_tab = SidebarTab::Settings;
-                        self.open_sidebar_responsive(available_w);
-                        self.filter_popover_open = false;
-                        self.save_prefs();
-                    }
-
-                    ui.add_space(10.0);
-                    let sep_y = ui.cursor().top();
-                    ui.painter().line_segment(
-                        [
-                            pos2(ui.max_rect().left() + 18.0, sep_y),
-                            pos2(ui.max_rect().right() - 18.0, sep_y),
-                        ],
-                        Stroke::new(1.0, p.stroke),
-                    );
-                    ui.add_space(10.0);
-
                     let scroll_h = (ui.available_height() - 52.0).max(80.0);
                     let total_unread: u32 = self
                         .snapshot
@@ -2314,12 +2264,11 @@ impl UploaderApp {
                     );
                     let fill = motion::lerp_color(
                         motion::lerp_color(
-                            Color32::from_rgba_unmultiplied(
-                                0xFF,
-                                0xFF,
-                                0xFF,
-                                if p.dark { 18 } else { 110 },
-                            ),
+                            if p.dark {
+                                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 18)
+                            } else {
+                                Color32::from_rgb(0xF1, 0xF1, 0xF3)
+                            },
                             p.card_hover,
                             hover_t,
                         ),
@@ -2346,10 +2295,7 @@ impl UploaderApp {
                         motion::lerp_color(p.muted, p.accent, active_t.max(hover_t * 0.5)),
                         1.7,
                     );
-                    if btn_resp
-                        .on_hover_text("Filter chats & glass appearance")
-                        .clicked()
-                    {
+                    if btn_resp.on_hover_text("Filter chats").clicked() {
                         self.filter_popover_open = !self.filter_popover_open;
                     }
                 });
@@ -2369,7 +2315,7 @@ impl UploaderApp {
                         ui.set_width(256.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Filters & Glass")
+                                RichText::new("Filters")
                                     .font(theme::semibold(13.5))
                                     .color(p.text),
                             );
@@ -2421,20 +2367,6 @@ impl UploaderApp {
                                     self.save_prefs();
                                 }
                             });
-                        });
-                        ui.add_space(10.0);
-                        widgets::section_label(ui, p, "Windows 11 Backdrop");
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                            for mode in WinBackdrop::ALL {
-                                if widgets::chip(ui, p, mode.label(), self.backdrop == mode)
-                                    .clicked()
-                                {
-                                    self.backdrop = mode;
-                                    self.save_prefs();
-                                }
-                            }
                         });
                         ui.add_space(10.0);
                         widgets::divider(ui, p);
@@ -2511,7 +2443,7 @@ impl UploaderApp {
                 let glass_fill = if p.dark {
                     Color32::from_rgba_unmultiplied(0x10, 0x15, 0x21, 112)
                 } else {
-                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 60)
+                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
                 };
                 ui.painter()
                     .rect_filled(card_rect, CornerRadius::same(18), glass_fill);
@@ -2532,12 +2464,14 @@ impl UploaderApp {
 
                 self.sidebar_top_header(&mut inner_ui, p);
 
-                if self.sidebar_tab != SidebarTab::Settings {
+                if matches!(
+                    self.sidebar_tab,
+                    SidebarTab::Messages | SidebarTab::Contacts
+                ) {
                     let hint = match self.sidebar_tab {
                         SidebarTab::Messages => "Search",
                         SidebarTab::Contacts => "Search contacts",
-                        SidebarTab::Calls => "Search calls",
-                        SidebarTab::Settings => "",
+                        SidebarTab::Settings | SidebarTab::Profile => "",
                     };
                     let (search_response, search_rect) = widgets::pill_search_input_id(
                         &mut inner_ui,
@@ -2560,10 +2494,10 @@ impl UploaderApp {
                 // (with bottom scroll padding so the last item clears the capsule).
                 let scroll_h = (card_rect.bottom() - 12.0 - inner_ui.cursor().top()).max(96.0);
                 match self.sidebar_tab {
-                    SidebarTab::Messages => self.sidebar_messages_view(&mut inner_ui, p, scroll_h),
                     SidebarTab::Contacts => self.sidebar_contacts_view(&mut inner_ui, p, scroll_h),
-                    SidebarTab::Calls => self.sidebar_calls_view(&mut inner_ui, p, scroll_h),
+                    SidebarTab::Messages => self.sidebar_messages_view(&mut inner_ui, p, scroll_h),
                     SidebarTab::Settings => self.sidebar_settings_view(&mut inner_ui, p, scroll_h),
+                    SidebarTab::Profile => self.sidebar_profile_view(&mut inner_ui, p, scroll_h),
                 }
 
                 let dock_rect = egui::Rect::from_min_max(
@@ -2592,8 +2526,8 @@ impl UploaderApp {
                 .map(|f| f.title.clone())
                 .unwrap_or_else(|| "Chats".into()),
             SidebarTab::Contacts => "Contacts".into(),
-            SidebarTab::Calls => "Calls".into(),
             SidebarTab::Settings => "Settings".into(),
+            SidebarTab::Profile => "Profile".into(),
         };
 
         ui.horizontal(|ui| {
@@ -2659,14 +2593,7 @@ impl UploaderApp {
                             self.send(EngineCommand::RefreshContacts);
                         }
                     }
-                    SidebarTab::Calls => {
-                        if widgets::icon_button(ui, p, Icon::Refresh, "Refresh call history")
-                            .clicked()
-                        {
-                            self.send(EngineCommand::RefreshCalls);
-                        }
-                    }
-                    SidebarTab::Settings => {}
+                    SidebarTab::Settings | SidebarTab::Profile => {}
                 }
             });
         });
@@ -2833,25 +2760,53 @@ impl UploaderApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if contacts.is_empty() {
-                    ui.add_space(32.0);
+                    ui.add_space(44.0);
                     ui.vertical_centered(|ui| {
-                        widgets::icon(ui, p, Icon::Contact, 30.0, p.faint);
-                        ui.add_space(8.0);
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            icon_rect.center(),
+                            32.0,
+                            if p.dark {
+                                p.accent_soft
+                            } else {
+                                Color32::from_rgb(0xEB, 0xF5, 0xFE)
+                            },
+                        );
+                        icons::paint_centered(
+                            ui.painter(),
+                            icon_rect.center(),
+                            28.0,
+                            Icon::Contact,
+                            p.accent,
+                            1.8,
+                        );
+                        ui.add_space(12.0);
                         ui.label(
                             RichText::new(if query.is_empty() {
-                                "No contacts available"
+                                "No contacts on Telegram yet"
                             } else {
                                 "No contacts match search"
                             })
-                            .size(13.0)
+                            .font(theme::semibold(14.5))
+                            .color(p.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(if query.is_empty() {
+                                "Your synced Telegram contacts will appear here."
+                            } else {
+                                "Try a different name or @username."
+                            })
+                            .size(11.5)
                             .color(p.muted),
                         );
                         if query.is_empty() {
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(
+                            ui.add_space(12.0);
+                            if widgets::primary_button(
                                 ui,
                                 p,
-                                "Load contacts",
+                                "Refresh contacts",
                                 Some(Icon::Refresh),
                                 true,
                             )
@@ -2878,98 +2833,6 @@ impl UploaderApp {
         }
     }
 
-    fn sidebar_calls_view(&mut self, ui: &mut egui::Ui, p: &Palette, scroll_h: f32) {
-        let query = self.search.trim().to_lowercase();
-        let calls: Vec<CallSummary> = self
-            .snapshot
-            .calls
-            .iter()
-            .filter(|c| {
-                query.is_empty()
-                    || c.peer_name.to_lowercase().contains(&query)
-                    || c.username
-                        .as_deref()
-                        .is_some_and(|u| u.to_lowercase().contains(&query))
-            })
-            .cloned()
-            .collect();
-
-        if self.snapshot.calls_loading && self.snapshot.calls.is_empty() {
-            ui.add_space(28.0);
-            ui.vertical_centered(|ui| {
-                ui.add(egui::Spinner::new().size(20.0).color(p.accent));
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Loading recent calls…")
-                        .size(12.5)
-                        .color(p.muted),
-                );
-            });
-            return;
-        }
-        if let Some(error) = self.snapshot.calls_error.clone() {
-            error_banner(ui, p, &error, true);
-        }
-
-        let mut clicked = None;
-        egui::ScrollArea::vertical()
-            .id_salt("calls-list")
-            .max_height(scroll_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if calls.is_empty() {
-                    ui.add_space(32.0);
-                    ui.vertical_centered(|ui| {
-                        widgets::icon(ui, p, Icon::Call, 30.0, p.faint);
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(if query.is_empty() {
-                                "No recent calls"
-                            } else {
-                                "No matching calls"
-                            })
-                            .size(13.0)
-                            .color(p.muted),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Telegram voice and video calls appear here.")
-                                .size(11.5)
-                                .color(p.faint),
-                        );
-                        if query.is_empty() {
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(
-                                ui,
-                                p,
-                                "Refresh calls",
-                                Some(Icon::Refresh),
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.send(EngineCommand::RefreshCalls);
-                            }
-                        }
-                    });
-                } else {
-                    let count = calls.len();
-                    for (idx, call) in calls.iter().enumerate() {
-                        let sel = self.snapshot.selected_chat == Some(call.peer_id);
-                        if call_row_liquid(ui, p, call, sel, idx + 1 < count) {
-                            clicked = Some(call.peer_id);
-                        }
-                    }
-                }
-                ui.add_space(74.0);
-            });
-        if let Some(peer_id) = clicked {
-            self.send(EngineCommand::SelectTarget { chat_id: peer_id });
-            self.dirty.store(true, Ordering::Relaxed);
-        }
-    }
-
     fn sidebar_settings_view(&mut self, ui: &mut egui::Ui, p: &Palette, scroll_h: f32) {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
@@ -2977,146 +2840,184 @@ impl UploaderApp {
             .max_height(scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
 
                 if let Some(account) = self.snapshot.account.clone() {
-                    theme::nested_card_frame(p).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            widgets::avatar(ui, p, &account.name, 48.0);
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&account.name)
-                                            .font(theme::semibold(14.5))
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
-                                );
-                                let detail =
-                                    match (account.username.as_deref(), account.phone.as_deref()) {
-                                        (Some(u), Some(ph)) => format!("@{u} · {ph}"),
-                                        (Some(u), None) => format!("@{u}"),
-                                        (None, Some(ph)) => ph.to_string(),
-                                        (None, None) => "Telegram account".to_string(),
-                                    };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(detail).size(11.5).color(p.muted),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add_space(2.0);
-                                connection_chip(
-                                    ui,
-                                    p,
-                                    &self.snapshot.connection,
-                                    self.snapshot.auth.clone(),
-                                    self.snapshot.network_online,
-                                    self.snapshot.auto_paused,
-                                    (self.snapshot.queue_running
-                                        && self.snapshot.active_count() > 0)
-                                        || self.snapshot.active_download_count() > 0,
-                                );
+                    let id_card = theme::nested_card_frame(p)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::ghost_button(ui, p, "Profile").clicked() {
+                                        self.sidebar_tab = SidebarTab::Profile;
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        let (av_rect, _) = ui
+                                            .allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                                        self.paint_account_avatar(
+                                            ui.painter(),
+                                            p,
+                                            av_rect.center(),
+                                            42.0,
+                                            &account.name,
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&account.name)
+                                                        .font(theme::semibold(14.5))
+                                                        .color(p.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            let detail = match (
+                                                account.phone.as_deref(),
+                                                account.username.as_deref(),
+                                            ) {
+                                                (Some(ph), Some(u)) => format!("{ph} · @{u}"),
+                                                (Some(ph), None) => ph.to_string(),
+                                                (None, Some(u)) => format!("@{u}"),
+                                                (None, None) => "Telegram account".to_string(),
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(detail).size(11.0).color(p.muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    });
+                                });
                             });
                         });
-                    });
+                    theme::paint_top_specular(
+                        ui.painter(),
+                        id_card.response.rect,
+                        12.0,
+                        p.highlight,
+                    );
                 }
 
+                // Group 1: Appearance
                 theme::nested_card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    widgets::section_label(ui, p, "Liquid Glass & Theme");
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(
-                                RichText::new("Dark appearance")
-                                    .font(theme::semibold(13.0))
-                                    .color(p.text),
-                            );
-                            ui.label(
-                                RichText::new("Radial GPU theme reveal")
-                                    .size(11.0)
-                                    .color(p.muted),
-                            );
-                        });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut dark = self.theme == ThemeMode::Dark;
                             let sw = widgets::toggle_switch(ui, p, &mut dark);
                             if sw.changed() {
                                 self.toggle_theme(&ctx, sw.rect.center());
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                settings_icon_chip(
+                                    ui,
+                                    Icon::Sun,
+                                    Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Dark appearance")
+                                                .font(theme::semibold(13.0))
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Toggle light / dark")
+                                                .size(11.0)
+                                                .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
                         });
-                    });
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Windows 11 DWM backdrop")
-                            .font(theme::semibold(12.0))
-                            .color(p.muted),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for mode in WinBackdrop::ALL {
-                            if widgets::chip(ui, p, mode.label(), self.backdrop == mode).clicked() {
-                                self.backdrop = mode;
-                                self.save_prefs();
-                            }
-                        }
                     });
                 });
 
+                // Group 2: Workspace preferences & Storage
                 theme::nested_card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    widgets::section_label(ui, p, "Workspace");
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Upload settings drawer")
-                                .font(theme::semibold(12.5))
-                                .color(p.text),
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut open = self.inspector_open;
                             if widgets::toggle_switch(ui, p, &mut open).changed() {
                                 self.inspector_open = open;
                                 self.save_prefs();
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                settings_icon_chip(
+                                    ui,
+                                    Icon::Sliders,
+                                    Color32::from_rgb(0x5E, 0x6A, 0xDF),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Upload settings drawer")
+                                            .font(theme::semibold(12.5))
+                                            .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(7.0);
+                    widgets::divider(ui, p);
+                    ui.add_space(7.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Include joined chats")
-                                .font(theme::semibold(12.5))
-                                .color(p.text),
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut show = self.show_joined;
                             if widgets::toggle_switch(ui, p, &mut show).changed() {
                                 self.show_joined = show;
                                 self.save_prefs();
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                settings_icon_chip(
+                                    ui,
+                                    Icon::Chats,
+                                    Color32::from_rgb(0x1F, 0x9C, 0xD6),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Include joined chats")
+                                            .font(theme::semibold(12.5))
+                                            .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(7.0);
                     widgets::divider(ui, p);
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "Downloads: {}",
-                                self.snapshot.download_dir.display()
-                            ))
-                            .size(11.0)
-                            .color(p.muted),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(self.snapshot.download_dir.display().to_string());
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        settings_icon_chip(ui, Icon::Folder, Color32::from_rgb(0x2B, 0x95, 0xEC));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                RichText::new("Download folder")
+                                    .font(theme::semibold(12.5))
+                                    .color(p.text),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.snapshot.download_dir.display().to_string())
+                                        .size(10.5)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(self.snapshot.download_dir.display().to_string());
+                        });
+                    });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -3135,9 +3036,13 @@ impl UploaderApp {
                             self.open_data_folder();
                         }
                     });
-                    ui.add_space(4.0);
+                });
+
+                // Group 3: App info & Sign out
+                theme::nested_card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        settings_icon_chip(ui, Icon::Info, Color32::from_rgb(0x6C, 0x73, 0x80));
                         if widgets::ghost_button(ui, p, "About Amar Gram").clicked() {
                             self.help_open = true;
                         }
@@ -3152,9 +3057,298 @@ impl UploaderApp {
             });
     }
 
-    /// Floating bottom Liquid Glass dock (`Contacts · Calls · Messages · Settings`).
+    fn sidebar_profile_view(&mut self, ui: &mut egui::Ui, p: &Palette, scroll_h: f32) {
+        egui::ScrollArea::vertical()
+            .id_salt("profile-sidebar-scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let Some(account) = self.snapshot.account.clone() else {
+                    ui.add_space(36.0);
+                    ui.vertical_centered(|ui| {
+                        widgets::icon(ui, p, Icon::User, 34.0, p.faint);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("No active account")
+                                .font(theme::semibold(14.0))
+                                .color(p.text),
+                        );
+                    });
+                    ui.add_space(74.0);
+                    return;
+                };
+
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    let updating = self.snapshot.profile_updating;
+                    let sense = if updating {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    };
+                    let (av_rect, av_resp) = ui.allocate_exact_size(Vec2::splat(76.0), sense);
+                    let av_hover = motion::transition_bool(
+                        ui.ctx(),
+                        av_resp.id.with("hover"),
+                        av_resp.hovered() && !updating,
+                        0.12,
+                        Curve::EaseOutStrong,
+                    );
+                    if av_hover > 0.01 {
+                        ui.painter().circle_stroke(
+                            av_rect.center(),
+                            38.5,
+                            Stroke::new(2.0, motion::with_alpha(p.accent, 0.75 * av_hover)),
+                        );
+                    }
+                    self.paint_account_avatar(
+                        ui.painter(),
+                        p,
+                        av_rect.center(),
+                        72.0,
+                        &account.name,
+                    );
+                    // Bottom-right camera badge prompting profile photo upload
+                    let badge_center = av_rect.right_bottom() - vec2(12.0, 12.0);
+                    let cutout = if p.dark {
+                        Color32::from_rgb(0x10, 0x15, 0x21)
+                    } else {
+                        Color32::WHITE
+                    };
+                    ui.painter().circle_filled(badge_center, 12.5, cutout);
+                    ui.painter().circle_filled(badge_center, 10.5, p.accent);
+                    icons::paint_centered(
+                        ui.painter(),
+                        badge_center,
+                        12.0,
+                        Icon::Camera,
+                        Color32::WHITE,
+                        1.6,
+                    );
+                    if av_resp.on_hover_text("Change profile photo").clicked() && !updating {
+                        self.pick_profile_photo();
+                    }
+
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&account.name)
+                                .font(theme::semibold(17.5))
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                    let (status_text, status_color) = if updating {
+                        ("updating profile…", p.accent)
+                    } else if !self.snapshot.network_online {
+                        ("offline", p.danger)
+                    } else if self.snapshot.auto_paused {
+                        ("reconnecting…", p.warning)
+                    } else {
+                        ("online", p.accent)
+                    };
+                    ui.label(RichText::new(status_text).size(12.0).color(status_color));
+                });
+
+                // 3 minimalist action tiles inspired by Telegram Light Profile
+                let saved_chat_id = self
+                    .snapshot
+                    .chats
+                    .iter()
+                    .find(|c| c.kind == ChatKind::Saved)
+                    .map(|c| c.id);
+                ui.horizontal(|ui| {
+                    let avail = ui.available_width();
+                    let spacing = 6.0;
+                    let tile_w = ((avail - spacing * 2.0) / 3.0).max(60.0);
+                    ui.spacing_mut().item_spacing.x = spacing;
+
+                    if profile_action_tile(
+                        ui,
+                        p,
+                        tile_w,
+                        Icon::Bookmark,
+                        "Saved",
+                        saved_chat_id.is_some(),
+                        p.text,
+                    ) && let Some(cid) = saved_chat_id
+                    {
+                        self.selected_folder = None;
+                        self.filter = ChatFilter::All;
+                        self.search.clear();
+                        self.sidebar_tab = SidebarTab::Messages;
+                        if self.workspace_tab == WorkspaceTab::Downloads {
+                            self.workspace_tab = WorkspaceTab::ChatFiles;
+                        }
+                        self.last_loaded_files_key = None;
+                        self.send(EngineCommand::SelectTarget { chat_id: cid });
+                        self.save_prefs();
+                        self.dirty.store(true, Ordering::Relaxed);
+                    }
+                    if profile_action_tile(ui, p, tile_w, Icon::Settings, "Settings", true, p.text)
+                    {
+                        self.sidebar_tab = SidebarTab::Settings;
+                    }
+                    if profile_action_tile(ui, p, tile_w, Icon::Logout, "Sign out", true, p.danger)
+                    {
+                        self.confirm_logout = true;
+                    }
+                });
+
+                // Clean grouped card: only Mobile & editable Username (no Session ID/API or Download folder)
+                let info_card = theme::nested_card_frame(p)
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        profile_detail_row(
+                            ui,
+                            p,
+                            account.phone.as_deref().unwrap_or("Hidden"),
+                            "Mobile",
+                        );
+                        ui.add_space(7.0);
+                        widgets::divider(ui, p);
+                        ui.add_space(7.0);
+                        let username_val = account
+                            .username
+                            .as_deref()
+                            .map(|u| format!("@{u}"))
+                            .unwrap_or_else(|| "Not set".to_string());
+                        if self.editing_username {
+                            ui.label(
+                                RichText::new("Username")
+                                    .font(theme::semibold(11.5))
+                                    .color(p.muted),
+                            );
+                            ui.add_space(4.0);
+                            let mut save_clicked = false;
+                            let mut cancel_clicked = false;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("@")
+                                        .font(theme::semibold(13.0))
+                                        .color(p.muted),
+                                );
+                                let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                let resp = ui.add_enabled(
+                                    !self.snapshot.profile_updating,
+                                    TextEdit::singleline(&mut self.username_draft)
+                                        .id(Id::unique("profile-username-edit"))
+                                        .desired_width(edit_w)
+                                        .hint_text("username (5-32 chars)")
+                                        .char_limit(32)
+                                        .font(TextStyle::Body)
+                                        .margin(Margin::symmetric(8, 6)),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !self.snapshot.profile_updating
+                                {
+                                    save_clicked = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if widgets::primary_button(
+                                    ui,
+                                    p,
+                                    if self.snapshot.profile_updating {
+                                        "Saving…"
+                                    } else {
+                                        "Save"
+                                    },
+                                    Some(Icon::Check),
+                                    !self.snapshot.profile_updating,
+                                )
+                                .clicked()
+                                {
+                                    save_clicked = true;
+                                }
+                                if widgets::ghost_button(ui, p, "Cancel").clicked()
+                                    && !self.snapshot.profile_updating
+                                {
+                                    cancel_clicked = true;
+                                }
+                            });
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                && !self.snapshot.profile_updating
+                            {
+                                cancel_clicked = true;
+                            }
+                            if let Some(err) = self
+                                .username_local_error
+                                .as_deref()
+                                .or(self.snapshot.profile_error.as_deref())
+                            {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(err).size(11.0).color(p.danger));
+                            }
+                            if cancel_clicked {
+                                self.editing_username = false;
+                                self.username_local_error = None;
+                                self.username_submit_pending = false;
+                            } else if save_clicked {
+                                match uploader_engine::normalize_and_validate_username(
+                                    &self.username_draft,
+                                ) {
+                                    Ok(normalized) => {
+                                        self.username_local_error = None;
+                                        self.username_submit_pending = true;
+                                        self.send(EngineCommand::UpdateUsername {
+                                            username: normalized,
+                                        });
+                                        self.dirty.store(true, Ordering::Relaxed);
+                                    }
+                                    Err(msg) => {
+                                        self.username_local_error = Some(msg.to_string());
+                                    }
+                                }
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::icon_button_sized(
+                                        ui,
+                                        p,
+                                        Icon::Edit,
+                                        "Edit username",
+                                        26.0,
+                                        p.accent,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.editing_username = true;
+                                        self.username_draft =
+                                            account.username.clone().unwrap_or_default();
+                                        self.username_local_error = None;
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        profile_detail_row(ui, p, &username_val, "Username");
+                                    });
+                                });
+                            });
+                            if let Some(err) = self.snapshot.profile_error.as_deref() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(err).size(11.0).color(p.danger));
+                            }
+                        }
+                    });
+                theme::paint_top_specular(ui.painter(), info_card.response.rect, 12.0, p.highlight);
+                ui.add_space(74.0);
+            });
+    }
+
+    /// Floating bottom Liquid Glass dock (`Contacts · Messages · Settings · Profile`).
     fn sidebar_bottom_dock(&mut self, ctx: &egui::Context, p: &Palette, dock_rect: egui::Rect) {
         self.workspace_glass.tab_capsule = Some(dock_rect);
+        let account_name = self
+            .snapshot
+            .account
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "Amar Gram".into());
         let unread_total: u32 = self
             .snapshot
             .chats
@@ -3168,11 +3362,14 @@ impl UploaderApp {
             .show(ctx, |ui| {
                 ui.set_min_size(dock_rect.size());
                 ui.set_max_size(dock_rect.size());
+                // Capture hover inside the whole floating dock capsule so list rows
+                // scrolling beneath it never react to pointer moves inside dock margins.
+                let _dock_blocker = ui.allocate_rect(dock_rect, Sense::hover());
 
                 let dock_fill = if p.dark {
                     Color32::from_rgba_unmultiplied(0x12, 0x18, 0x25, 138)
                 } else {
-                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 72)
+                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 236)
                 };
                 let painter = ui.painter();
                 painter.rect_filled(dock_rect, CornerRadius::same(27), dock_fill);
@@ -3185,7 +3382,7 @@ impl UploaderApp {
                 theme::paint_top_specular(painter, dock_rect, 25.0, p.highlight);
 
                 let inner = dock_rect.shrink(4.0);
-                let tab_w = (inner.width() / 4.0).max(40.0);
+                let tab_w = (inner.width() / SidebarTab::ALL.len() as f32).max(40.0);
 
                 for (idx, tab) in SidebarTab::ALL.into_iter().enumerate() {
                     let item_rect = egui::Rect::from_min_max(
@@ -3206,7 +3403,7 @@ impl UploaderApp {
                         ui.ctx(),
                         resp.id.with("sel"),
                         active,
-                        0.18,
+                        0.16,
                         Curve::EaseOutStrong,
                     );
                     let hover_t = motion::transition_bool(
@@ -3216,41 +3413,83 @@ impl UploaderApp {
                         0.12,
                         Curve::EaseOutStrong,
                     );
-                    let press_t = motion::transition_bool(
-                        ui.ctx(),
-                        resp.id.with("press"),
-                        resp.is_pointer_button_down_on(),
-                        0.09,
-                        Curve::EaseOutStrong,
-                    );
-                    let draw_rect = motion::scale_rect(item_rect, 1.0 - 0.03 * press_t);
 
+                    // Clean #EBF5FE pill for both hover and selection in Light mode,
+                    // without shrinking or flashing the container on click.
                     if hover_t > 0.02 && !active {
-                        ui.painter().rect_filled(
-                            draw_rect,
-                            CornerRadius::same(23),
-                            motion::with_alpha(p.card_hover, 0.35 * hover_t),
-                        );
+                        let hover_fill = if p.dark {
+                            motion::with_alpha(p.card_hover, 0.35 * hover_t)
+                        } else {
+                            motion::with_alpha(p.card_hover, hover_t)
+                        };
+                        ui.painter()
+                            .rect_filled(item_rect, CornerRadius::same(23), hover_fill);
                     }
                     if sel_t > 0.02 {
-                        let pill_fill = motion::with_alpha(p.accent_soft, 0.65 * sel_t);
+                        let pill_fill = if p.dark {
+                            motion::with_alpha(p.accent_soft, 0.65 * sel_t)
+                        } else {
+                            motion::with_alpha(p.accent_soft, sel_t)
+                        };
                         ui.painter()
-                            .rect_filled(draw_rect, CornerRadius::same(23), pill_fill);
-                        ui.painter().rect_stroke(
-                            draw_rect,
-                            CornerRadius::same(23),
-                            Stroke::new(1.0, motion::with_alpha(p.accent, 0.62 * sel_t)),
-                            StrokeKind::Inside,
-                        );
+                            .rect_filled(item_rect, CornerRadius::same(23), pill_fill);
+                        if p.dark {
+                            ui.painter().rect_stroke(
+                                item_rect,
+                                CornerRadius::same(23),
+                                Stroke::new(1.0, motion::with_alpha(p.accent, 0.62 * sel_t)),
+                                StrokeKind::Inside,
+                            );
+                        }
                     }
 
+                    let rest_fg = if p.dark { p.muted } else { p.text };
+                    let hover_fg = if p.dark { p.text } else { p.accent };
                     let fg = motion::lerp_color(
-                        motion::lerp_color(p.muted, p.text, hover_t * 0.7),
+                        motion::lerp_color(rest_fg, hover_fg, hover_t * 0.75),
                         p.accent,
                         sel_t,
                     );
-                    let icon_center = pos2(draw_rect.center().x, draw_rect.top() + 15.0);
-                    icons::paint_centered(ui.painter(), icon_center, 16.0, tab.icon(), fg, 1.7);
+                    let icon_center = pos2(item_rect.center().x, item_rect.top() + 15.5);
+                    if tab == SidebarTab::Profile {
+                        let badge_r = 9.5;
+                        let badge_fill = if p.dark {
+                            Color32::from_rgb(0x2B, 0x95, 0xEC)
+                        } else {
+                            p.accent
+                        };
+                        if sel_t > 0.04 {
+                            ui.painter().circle_stroke(
+                                icon_center,
+                                badge_r + 1.8,
+                                Stroke::new(1.3, motion::with_alpha(p.accent, 0.55 * sel_t)),
+                            );
+                        }
+                        if let Some((_, handle)) = &self.avatar_texture {
+                            widgets::paint_avatar_texture(
+                                ui.painter(),
+                                icon_center,
+                                badge_r * 2.0,
+                                handle.id(),
+                                p.dark,
+                            );
+                        } else {
+                            ui.painter().circle_filled(icon_center, badge_r, badge_fill);
+                            let letters = widgets::initials(&account_name);
+                            let init_galley = ui.painter().layout_no_wrap(
+                                letters,
+                                theme::semibold(8.2),
+                                Color32::WHITE,
+                            );
+                            ui.painter().galley(
+                                icon_center - init_galley.size() / 2.0,
+                                init_galley,
+                                Color32::WHITE,
+                            );
+                        }
+                    } else {
+                        icons::paint_centered(ui.painter(), icon_center, 16.0, tab.icon(), fg, 1.7);
+                    }
                     if tab == SidebarTab::Messages && unread_total > 0 {
                         widgets::paint_unread_badge_cutout(
                             ui.painter(),
@@ -3270,8 +3509,8 @@ impl UploaderApp {
                     );
                     ui.painter().galley(
                         pos2(
-                            draw_rect.center().x - label_galley.size().x / 2.0,
-                            draw_rect.bottom() - label_galley.size().y - 5.0,
+                            item_rect.center().x - label_galley.size().x / 2.0,
+                            item_rect.bottom() - label_galley.size().y - 5.0,
                         ),
                         label_galley,
                         fg,
@@ -3279,20 +3518,11 @@ impl UploaderApp {
 
                     if resp.clicked() && self.sidebar_tab != tab {
                         self.sidebar_tab = tab;
-                        match tab {
-                            SidebarTab::Contacts
-                                if self.snapshot.contacts.is_empty()
-                                    && !self.snapshot.contacts_loading =>
-                            {
-                                self.send(EngineCommand::RefreshContacts);
-                            }
-                            SidebarTab::Calls
-                                if self.snapshot.calls.is_empty()
-                                    && !self.snapshot.calls_loading =>
-                            {
-                                self.send(EngineCommand::RefreshCalls);
-                            }
-                            _ => {}
+                        if tab == SidebarTab::Contacts
+                            && self.snapshot.contacts.is_empty()
+                            && !self.snapshot.contacts_loading
+                        {
+                            self.send(EngineCommand::RefreshContacts);
                         }
                     }
                 }
@@ -4381,7 +4611,7 @@ impl UploaderApp {
         let pill_fill = if p.dark {
             Color32::from_rgba_unmultiplied(0x12, 0x18, 0x25, 138)
         } else {
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 72)
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
         };
         let pill_resp = Frame::new()
             .fill(pill_fill)
@@ -4463,7 +4693,7 @@ impl UploaderApp {
                 let glass_fill = if p.dark {
                     Color32::from_rgba_unmultiplied(0x10, 0x15, 0x21, 112)
                 } else {
-                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 60)
+                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
                 };
                 ui.painter()
                     .rect_filled(card_rect, CornerRadius::same(18), glass_fill);
@@ -4532,13 +4762,12 @@ impl UploaderApp {
                                         ui.add_space(7.0);
                                         ui.horizontal(|ui| {
                                             if chat.created_by_me {
-                                                widgets::badge(
-                                                    ui,
-                                                    p,
-                                                    "CREATED",
-                                                    p.success,
-                                                    p.success.gamma_multiply(0.14),
-                                                );
+                                                let (fg, bg) = if p.dark {
+                                                    (p.success, p.success.gamma_multiply(0.14))
+                                                } else {
+                                                    (p.accent, p.accent_soft)
+                                                };
+                                                widgets::badge(ui, p, "CREATED", fg, bg);
                                             }
                                             if chat.forum {
                                                 widgets::badge(
@@ -4926,7 +5155,15 @@ impl UploaderApp {
                         ui.add_space(4.0);
                         if let Some(account) = self.snapshot.account.clone() {
                             ui.horizontal(|ui| {
-                                widgets::avatar(ui, p, &account.name, 30.0);
+                                let (av_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                self.paint_account_avatar(
+                                    ui.painter(),
+                                    p,
+                                    av_rect.center(),
+                                    30.0,
+                                    &account.name,
+                                );
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     ui.add(
@@ -4937,11 +5174,11 @@ impl UploaderApp {
                                         )
                                         .truncate(),
                                     );
-                                    let session_sub = if self.snapshot.api_id > 0 {
-                                        format!("API ID {}", self.snapshot.api_id)
-                                    } else {
-                                        "Telegram session".to_string()
-                                    };
+                                    let session_sub = account
+                                        .username
+                                        .as_deref()
+                                        .map(|u| format!("@{u}"))
+                                        .unwrap_or_else(|| self.snapshot.connection.clone());
                                     ui.label(
                                         RichText::new(session_sub)
                                             .font(theme::tabular(10.0))
@@ -5608,21 +5845,31 @@ fn folder_rail_item(
 
     let hover_bg = motion::lerp_color(
         Color32::TRANSPARENT,
-        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, if p.dark { 20 } else { 88 }),
+        if p.dark {
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 20)
+        } else {
+            p.card_hover
+        },
         hover_t,
     );
-    let active_bg = motion::with_alpha(p.accent_soft, 0.55);
+    let active_bg = if p.dark {
+        motion::with_alpha(p.accent_soft, 0.55)
+    } else {
+        p.accent_soft
+    };
     let bg = motion::lerp_color(hover_bg, active_bg, sel_t);
     if bg.a() > 0 {
         painter.rect_filled(draw_rect, CornerRadius::same(14), bg);
     }
     if sel_t > 0.04 {
-        painter.rect_stroke(
-            draw_rect,
-            CornerRadius::same(14),
-            Stroke::new(1.0, motion::with_alpha(p.accent, 0.5 * sel_t)),
-            StrokeKind::Inside,
-        );
+        if p.dark {
+            painter.rect_stroke(
+                draw_rect,
+                CornerRadius::same(14),
+                Stroke::new(1.0, motion::with_alpha(p.accent, 0.5 * sel_t)),
+                StrokeKind::Inside,
+            );
+        }
         // Fluent 2 / Unigram vertical indicator pill on the left edge
         let ind_rect = egui::Rect::from_center_size(
             pos2(draw_rect.left() + 3.0, draw_rect.center().y - 6.0),
@@ -5741,18 +5988,15 @@ fn chat_row(
         0.13,
         Curve::EaseOutStrong,
     );
-    let press_t = motion::transition_bool(
-        ctx,
-        response.id.with("press"),
-        response.is_pointer_button_down_on(),
-        0.10,
-        Curve::EaseOutStrong,
-    );
 
-    let draw_rect = motion::scale_rect(rect, 1.0 - 0.014 * press_t);
+    let draw_rect = rect;
     let painter = ui.painter();
 
-    let hover_bg = motion::lerp_color(Color32::TRANSPARENT, p.card_hover, hover_t * 0.72);
+    let hover_bg = motion::lerp_color(
+        Color32::TRANSPARENT,
+        p.card_hover,
+        hover_t * if p.dark { 0.72 } else { 1.0 },
+    );
     let bg = motion::lerp_color(hover_bg, p.accent_soft, sel_t);
     if bg.a() > 0 {
         painter.rect_filled(draw_rect, CornerRadius::same(14), bg);
@@ -5761,7 +6005,10 @@ fn chat_row(
         painter.rect_stroke(
             draw_rect,
             CornerRadius::same(14),
-            Stroke::new(1.0, motion::with_alpha(p.accent, 0.48 * sel_t)),
+            Stroke::new(
+                1.0,
+                motion::with_alpha(p.accent, (if p.dark { 0.48 } else { 0.22 }) * sel_t),
+            ),
             StrokeKind::Inside,
         );
     } else if show_divider && hover_t < 0.05 {
@@ -5808,7 +6055,12 @@ fn chat_row(
 
     if has_owner {
         let badge_text = "OWNER";
-        let galley = painter.layout_no_wrap(badge_text.to_owned(), theme::semibold(8.2), p.success);
+        let (badge_fg, badge_bg) = if p.dark {
+            (p.success, p.success.gamma_multiply(0.16))
+        } else {
+            (p.muted, Color32::from_rgb(0xF1, 0xF1, 0xF3))
+        };
+        let galley = painter.layout_no_wrap(badge_text.to_owned(), theme::semibold(8.2), badge_fg);
         let badge_rect = egui::Rect::from_min_size(
             pos2(
                 draw_rect.right() - 10.0 - galley.size().x - 10.0,
@@ -5816,12 +6068,8 @@ fn chat_row(
             ),
             vec2(galley.size().x + 10.0, 16.0),
         );
-        painter.rect_filled(
-            badge_rect,
-            CornerRadius::same(5),
-            p.success.gamma_multiply(0.16),
-        );
-        painter.galley(badge_rect.center() - galley.size() / 2.0, galley, p.success);
+        painter.rect_filled(badge_rect, CornerRadius::same(5), badge_bg);
+        painter.galley(badge_rect.center() - galley.size() / 2.0, galley, badge_fg);
     }
 
     if chat.unread_count > 0 {
@@ -5911,7 +6159,11 @@ fn contact_row_liquid(
     let draw_rect = rect;
     let painter = ui.painter();
 
-    let hover_bg = motion::lerp_color(Color32::TRANSPARENT, p.card_hover, hover_t * 0.72);
+    let hover_bg = motion::lerp_color(
+        Color32::TRANSPARENT,
+        p.card_hover,
+        hover_t * if p.dark { 0.72 } else { 1.0 },
+    );
     let bg = motion::lerp_color(hover_bg, p.accent_soft, sel_t);
     if bg.a() > 0 {
         painter.rect_filled(draw_rect, CornerRadius::same(14), bg);
@@ -5920,7 +6172,10 @@ fn contact_row_liquid(
         painter.rect_stroke(
             draw_rect,
             CornerRadius::same(14),
-            Stroke::new(1.0, motion::with_alpha(p.accent, 0.48 * sel_t)),
+            Stroke::new(
+                1.0,
+                motion::with_alpha(p.accent, (if p.dark { 0.48 } else { 0.22 }) * sel_t),
+            ),
             StrokeKind::Inside,
         );
     } else if show_divider && hover_t < 0.05 {
@@ -5929,7 +6184,14 @@ fn contact_row_liquid(
                 pos2(draw_rect.left() + 66.0, rect.bottom() - 0.5),
                 pos2(draw_rect.right() - 10.0, rect.bottom() - 0.5),
             ],
-            Stroke::new(1.0, Color32::from_white_alpha(if p.dark { 14 } else { 18 })),
+            Stroke::new(
+                1.0,
+                if p.dark {
+                    Color32::from_white_alpha(14)
+                } else {
+                    p.stroke
+                },
+            ),
         );
     }
 
@@ -5965,128 +6227,85 @@ fn contact_row_liquid(
     response.clicked()
 }
 
-fn call_row_liquid(
+fn settings_icon_chip(ui: &mut egui::Ui, icon: Icon, tint: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(7), tint);
+    icons::paint_centered(
+        ui.painter(),
+        rect.center(),
+        14.5,
+        icon,
+        Color32::WHITE,
+        1.65,
+    );
+}
+
+fn profile_action_tile(
     ui: &mut egui::Ui,
     p: &Palette,
-    call: &CallSummary,
-    selected: bool,
-    show_divider: bool,
+    width: f32,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+    tint: Color32,
 ) -> bool {
-    let width = ui.available_width();
-    let text_avail_w = (width - 96.0).max(96.0);
-    let name_color = if call.direction == CallDirection::Missed {
-        p.danger
+    let sense = if enabled {
+        Sense::click()
     } else {
-        p.text
+        Sense::hover()
     };
-    let title_galley = layout_single_line(
-        ui.painter(),
-        call.peer_name.clone(),
-        theme::semibold(14.0),
-        name_color,
-        text_avail_w,
-    );
-    let dir_label = match call.direction {
-        CallDirection::Incoming => "Incoming",
-        CallDirection::Outgoing => "Outgoing",
-        CallDirection::Missed => "Missed",
-    };
-    let dur = call
-        .duration_secs
-        .map(|s| format!(" ({}m {:02}s)", s / 60, s % 60))
-        .unwrap_or_default();
-    let sub_text = format!("{dir_label}{dur} · {}", format_call_time(call.date_unix));
-    let sub_galley = layout_single_line(
-        ui.painter(),
-        sub_text,
-        egui::FontId::new(12.2, egui::FontFamily::Proportional),
-        p.muted,
-        text_avail_w - 16.0,
-    );
-
-    let content_h = title_galley.size().y + 3.0 + sub_galley.size().y;
-    let row_h = (content_h + 22.0).max(64.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-    let ctx = ui.ctx();
-    let sel_t = motion::transition_bool(
-        ctx,
-        response.id.with("sel"),
-        selected,
-        0.16,
-        Curve::EaseOutStrong,
-    );
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 54.0), sense);
     let hover_t = motion::transition_bool(
-        ctx,
-        response.id.with("hover"),
-        response.hovered(),
-        0.13,
+        ui.ctx(),
+        resp.id.with("hover"),
+        resp.hovered() && enabled,
+        0.12,
         Curve::EaseOutStrong,
     );
+    let rest_fill = if p.dark { p.card } else { Color32::WHITE };
+    let fill = motion::lerp_color(rest_fill, p.card_hover, hover_t);
     let painter = ui.painter();
-    let hover_bg = motion::lerp_color(Color32::TRANSPARENT, p.card_hover, hover_t * 0.72);
-    let bg = motion::lerp_color(hover_bg, p.accent_soft, sel_t);
-    if bg.a() > 0 {
-        painter.rect_filled(rect, CornerRadius::same(14), bg);
-    }
-    if sel_t > 0.02 {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(14),
-            Stroke::new(1.0, motion::with_alpha(p.accent, 0.48 * sel_t)),
-            StrokeKind::Inside,
-        );
-    } else if show_divider && hover_t < 0.05 {
-        painter.line_segment(
-            [
-                pos2(rect.left() + 66.0, rect.bottom() - 0.5),
-                pos2(rect.right() - 10.0, rect.bottom() - 0.5),
-            ],
-            Stroke::new(1.0, Color32::from_white_alpha(if p.dark { 14 } else { 18 })),
-        );
-    }
-
-    let avatar_center = pos2(rect.left() + 30.0, rect.center().y);
-    widgets::paint_avatar(painter, p, avatar_center, 44.0, &call.peer_name);
-
-    let text_left = rect.left() + 64.0;
-    let text_top = rect.center().y - content_h / 2.0;
-    painter.galley(pos2(text_left, text_top), title_galley.clone(), name_color);
-
-    let dir_icon = match call.direction {
-        CallDirection::Incoming => Icon::CallIncoming,
-        CallDirection::Outgoing => Icon::CallOutgoing,
-        CallDirection::Missed => Icon::CallMissed,
-    };
-    let dir_color = match call.direction {
-        CallDirection::Incoming => p.success,
-        CallDirection::Outgoing => p.info,
-        CallDirection::Missed => p.danger,
-    };
-    let sub_y = text_top + title_galley.size().y + 3.0;
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0, p.stroke),
+        StrokeKind::Inside,
+    );
+    let fg = if enabled { tint } else { p.faint };
     icons::paint_centered(
         painter,
-        pos2(text_left + 6.0, sub_y + sub_galley.size().y / 2.0),
-        11.0,
-        dir_icon,
-        dir_color,
-        1.5,
+        pos2(rect.center().x, rect.top() + 19.0),
+        16.0,
+        icon,
+        fg,
+        1.65,
     );
-    painter.galley(pos2(text_left + 16.0, sub_y), sub_galley, p.muted);
+    let galley = painter.layout_no_wrap(label.to_owned(), theme::semibold(11.0), fg);
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.bottom() - galley.size().y - 8.0,
+        ),
+        galley,
+        fg,
+    );
+    enabled && resp.clicked()
+}
 
-    let media_icon = if call.video {
-        Icon::VideoCall
-    } else {
-        Icon::Call
-    };
-    icons::paint_centered(
-        painter,
-        pos2(rect.right() - 20.0, rect.center().y),
-        17.0,
-        media_icon,
-        p.muted,
-        1.5,
-    );
-    response.clicked()
+fn profile_detail_row(ui: &mut egui::Ui, p: &Palette, value: &str, label: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(value)
+                    .font(theme::semibold(13.0))
+                    .color(p.text),
+            )
+            .truncate(),
+        );
+        ui.label(RichText::new(label).size(11.0).color(p.muted));
+    });
 }
 
 fn format_percent_label(transferred: u64, total: u64, completed: bool) -> String {
@@ -6161,12 +6380,16 @@ fn remote_file_row(
     });
 
     let fill = if is_active {
-        motion::lerp_color(p.card, p.accent_soft, 0.22)
+        motion::lerp_color(p.card, p.accent_soft, if p.dark { 0.22 } else { 0.72 })
     } else {
-        motion::lerp_color(p.card, p.card_hover, hover_t * 0.85)
+        motion::lerp_color(
+            p.card,
+            p.card_hover,
+            hover_t * if p.dark { 0.85 } else { 1.0 },
+        )
     };
     let border = if is_active {
-        motion::with_alpha(p.accent, 0.45)
+        motion::with_alpha(p.accent, if p.dark { 0.45 } else { 0.30 })
     } else if is_waiting {
         motion::with_alpha(p.warning, 0.45)
     } else {
@@ -6268,6 +6491,7 @@ fn remote_file_row(
                             DownloadStatus::Failed => p.danger,
                             _ => p.accent,
                         };
+                        ui.add_space(3.0);
                         widgets::progress_smooth(
                             ui,
                             p,
@@ -6433,12 +6657,16 @@ fn download_row(
     );
 
     let fill = if item.status.is_active() {
-        motion::lerp_color(p.card, p.accent_soft, 0.25)
+        motion::lerp_color(p.card, p.accent_soft, if p.dark { 0.25 } else { 0.72 })
     } else {
-        motion::lerp_color(p.card, p.card_hover, hover_t * 0.85)
+        motion::lerp_color(
+            p.card,
+            p.card_hover,
+            hover_t * if p.dark { 0.85 } else { 1.0 },
+        )
     };
     let border = if item.status.is_active() {
-        motion::with_alpha(p.accent, 0.45)
+        motion::with_alpha(p.accent, if p.dark { 0.45 } else { 0.30 })
     } else if item.status == DownloadStatus::Failed {
         motion::with_alpha(p.danger, 0.45)
     } else {
@@ -6680,13 +6908,17 @@ fn queue_row(
     );
 
     let base_fill = if item.status.is_active() {
-        motion::lerp_color(p.card, p.accent_soft, 0.25)
+        motion::lerp_color(p.card, p.accent_soft, if p.dark { 0.25 } else { 0.72 })
     } else {
         p.card
     };
-    let fill = motion::lerp_color(base_fill, p.card_hover, hover_t * 0.85);
+    let fill = motion::lerp_color(
+        base_fill,
+        p.card_hover,
+        hover_t * if p.dark { 0.85 } else { 1.0 },
+    );
     let base_stroke = if item.status.is_active() {
-        motion::with_alpha(p.accent, 0.45)
+        motion::with_alpha(p.accent, if p.dark { 0.45 } else { 0.30 })
     } else if item.status == ItemStatus::Failed {
         motion::with_alpha(p.danger, 0.45)
     } else {
@@ -7093,7 +7325,13 @@ fn kind_color(kind: uploader_engine::MediaKind, p: &Palette) -> Color32 {
     match kind {
         MediaKind::Image => p.info,
         MediaKind::Video => Color32::from_rgb(0x8E, 0x82, 0xF0),
-        MediaKind::Audio => p.success,
+        MediaKind::Audio => {
+            if p.dark {
+                p.success
+            } else {
+                Color32::from_rgb(0x0E, 0x94, 0xB4)
+            }
+        }
         MediaKind::Document => p.muted,
     }
 }
@@ -7110,38 +7348,12 @@ fn open_safe_directory(path: PathBuf) {
     });
 }
 
-fn to_win_backdrop(mode: PersistedBackdrop) -> WinBackdrop {
-    match mode {
-        PersistedBackdrop::Acrylic => WinBackdrop::Acrylic,
-        PersistedBackdrop::Mica => WinBackdrop::Mica,
-        PersistedBackdrop::TabbedMica => WinBackdrop::TabbedMica,
-        PersistedBackdrop::None => WinBackdrop::None,
-    }
+fn to_win_backdrop(_mode: PersistedBackdrop) -> WinBackdrop {
+    WinBackdrop::AppGlass
 }
 
-fn to_persisted_backdrop(mode: WinBackdrop) -> PersistedBackdrop {
-    match mode {
-        WinBackdrop::Acrylic => PersistedBackdrop::Acrylic,
-        WinBackdrop::Mica => PersistedBackdrop::Mica,
-        WinBackdrop::TabbedMica => PersistedBackdrop::TabbedMica,
-        WinBackdrop::None => PersistedBackdrop::None,
-    }
-}
-
-fn format_call_time(unix_secs: i64) -> String {
-    if unix_secs <= 0 {
-        return "—".into();
-    }
-    let age = (now_unix() as i64).saturating_sub(unix_secs);
-    if age < 60 {
-        "Just now".into()
-    } else if age < 3600 {
-        format!("{}m ago", age / 60)
-    } else if age < 86_400 {
-        format!("{}h ago", age / 3600)
-    } else {
-        format_date_short(unix_secs as i32)
-    }
+fn to_persisted_backdrop(_mode: WinBackdrop) -> PersistedBackdrop {
+    PersistedBackdrop::AppGlass
 }
 
 fn status_color(status: ItemStatus, p: &Palette) -> Color32 {
@@ -7185,15 +7397,20 @@ mod tests {
 
     #[test]
     fn win_backdrop_prefs_round_trip() {
+        assert_eq!(WinBackdrop::default(), WinBackdrop::AppGlass);
         for mode in WinBackdrop::ALL {
             assert_eq!(to_win_backdrop(to_persisted_backdrop(mode)), mode);
         }
+        assert_eq!(
+            to_win_backdrop(PersistedBackdrop::Legacy),
+            WinBackdrop::AppGlass
+        );
     }
 
     #[test]
     fn sidebar_tabs_keep_requested_order_and_labels() {
         let labels: Vec<_> = SidebarTab::ALL.into_iter().map(SidebarTab::label).collect();
-        assert_eq!(labels, vec!["Contacts", "Calls", "Messages", "Settings"]);
+        assert_eq!(labels, vec!["Contacts", "Messages", "Settings", "Profile"]);
     }
 
     #[test]

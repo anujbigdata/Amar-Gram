@@ -27,11 +27,11 @@ pub use engine::EngineHandle;
 pub use natural::{compare_names, sort_paths};
 pub use path_safety::{clean_display_text, ensure_safe_local_directory, is_safe_local_directory};
 pub use types::{
-    AccountInfo, AudioFormat, AuthState, CallDirection, CallSummary, ChatFileFilter, ChatFolder,
-    ChatKind, ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand,
+    AccountAvatar, AccountInfo, AudioFormat, AuthState, CallDirection, CallSummary, ChatFileFilter,
+    ChatFolder, ChatKind, ChatSummary, ContactSummary, DownloadItem, DownloadStatus, EngineCommand,
     EngineSnapshot, FolderIconKind, ImageFormat, ItemStatus, NewChatKind, ParseMode,
     RemoteFileSummary, TopicSummary, UploadItem, UploadMode, UploadResumeState, UploadSettings,
-    VideoFormat, format_bytes, format_eta, format_speed, now_unix,
+    VideoFormat, format_bytes, format_eta, format_speed, normalize_and_validate_username, now_unix,
 };
 pub use uploader_media::MediaKind;
 

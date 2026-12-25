@@ -134,10 +134,8 @@ impl GlassBackdrop {
         let composite_alpha = backdrop_composite_alpha(backdrop, authenticated, theme);
 
         let Some(rs) = self.render_state.clone() else {
-            let fallback = if backdrop == WinBackdrop::None {
-                theme.palette().bg
-            } else {
-                egui::Color32::TRANSPARENT
+            let fallback = match backdrop {
+                WinBackdrop::AppGlass => theme.palette().bg,
             };
             painter.set(
                 slot,
@@ -176,11 +174,11 @@ impl GlassBackdrop {
         inner.scene.appearance = Appearance {
             dark: theme == ThemeMode::Dark,
             transparency: if authenticated {
-                if theme == ThemeMode::Dark { 0.78 } else { 0.40 }
+                if theme == ThemeMode::Dark { 0.78 } else { 0.28 }
             } else if theme == ThemeMode::Dark {
                 0.70
             } else {
-                0.48
+                0.36
             },
             reduce_transparency: false,
             increase_contrast: false,
@@ -210,23 +208,11 @@ impl GlassBackdrop {
 
 pub(crate) fn backdrop_composite_alpha(
     backdrop: WinBackdrop,
-    authenticated: bool,
-    theme: ThemeMode,
+    _authenticated: bool,
+    _theme: ThemeMode,
 ) -> u8 {
     match backdrop {
-        WinBackdrop::None => 255,
-        WinBackdrop::Acrylic => match (theme, authenticated) {
-            (ThemeMode::Dark, true) => 216,
-            (ThemeMode::Dark, false) => 224,
-            (ThemeMode::Light, true) => 172,
-            (ThemeMode::Light, false) => 190,
-        },
-        WinBackdrop::Mica | WinBackdrop::TabbedMica => match (theme, authenticated) {
-            (ThemeMode::Dark, true) => 226,
-            (ThemeMode::Dark, false) => 232,
-            (ThemeMode::Light, true) => 186,
-            (ThemeMode::Light, false) => 202,
-        },
+        WinBackdrop::AppGlass => 255,
     }
 }
 
@@ -424,16 +410,16 @@ impl Inner {
     fn sync_workspace_layout(&mut self, layout: &WorkspaceGlassLayout, theme: ThemeMode) -> bool {
         let mut changed = clear_slab(&mut self.scene, &mut self.login);
         let dark = theme == ThemeMode::Dark;
-        let accent = Color::hex(if dark { 0x30C45D } else { 0x209C44 }).with_alpha(if dark {
-            0.28
+        let accent = if dark {
+            Color::hex(0x30C45D).with_alpha(0.28)
         } else {
-            0.20
-        });
-        let folder_tint = Color::hex(if dark { 0x30C45D } else { 0x209C44 }).with_alpha(if dark {
-            0.22
+            Color::hex(0x2481CC).with_alpha(0.10)
+        };
+        let folder_tint = if dark {
+            Color::hex(0x30C45D).with_alpha(0.22)
         } else {
-            0.15
-        });
+            Color::hex(0x2481CC).with_alpha(0.08)
+        };
 
         changed |= sync_slab(
             &mut self.scene,
@@ -442,7 +428,7 @@ impl Inner {
             SlabShape::Rounded(WORKSPACE_PANEL_RADIUS),
             SlabStyle::RegularPanel,
             0,
-            true,
+            false,
         );
         changed |= sync_slab(
             &mut self.scene,
@@ -466,7 +452,7 @@ impl Inner {
                 spring_glide: true,
             },
             1,
-            true,
+            false,
         );
         changed |= sync_slab(
             &mut self.scene,
@@ -475,7 +461,7 @@ impl Inner {
             SlabShape::Capsule,
             SlabStyle::ClearBar,
             1,
-            true,
+            false,
         );
         changed |= sync_slab(
             &mut self.scene,
@@ -484,7 +470,7 @@ impl Inner {
             SlabShape::Capsule,
             SlabStyle::ClearBar,
             1,
-            true,
+            false,
         );
         changed |= sync_slab(
             &mut self.scene,
@@ -499,7 +485,7 @@ impl Inner {
                 spring_glide: true,
             },
             2,
-            true,
+            false,
         );
         changed |= sync_slab(
             &mut self.scene,
@@ -508,7 +494,7 @@ impl Inner {
             SlabShape::Capsule,
             SlabStyle::ClearBar,
             1,
-            true,
+            false,
         );
 
         let cards = &layout.workspace_cards;
@@ -823,10 +809,11 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
     let base = if dark {
         [0x0A, 0x0E, 0x16]
     } else {
-        [0xEC, 0xF1, 0xF8]
+        [0xF1, 0xF1, 0xF3]
     };
-    // Atmospheric Telegram-inspired aurora mesh so every floating Liquid Glass bezel
-    // refracts crisp emerald, azure, and slate gradients at its beveled edges.
+    // In Dark mode keep the existing atmospheric aurora mesh.
+    // In Light mode use a strictly minimalist #F1F1F3 canvas with subtle #FFFFFF /
+    // soft #EBF5FE ice sheen so white glass surfaces have zero green tint.
     let glows: &[(f32, f32, f32, f32, [f32; 3])] = if dark {
         &[
             (0.08, 0.14, 0.56, 0.26, [34.0, 108.0, 214.0]),
@@ -837,10 +824,9 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
         ]
     } else {
         &[
-            (0.08, 0.14, 0.58, 0.32, [68.0, 152.0, 245.0]),
-            (0.18, 0.90, 0.46, 0.28, [52.0, 196.0, 108.0]),
-            (0.88, 0.22, 0.54, 0.22, [138.0, 114.0, 240.0]),
-            (0.90, 0.80, 0.46, 0.24, [54.0, 180.0, 102.0]),
+            (0.12, 0.14, 0.62, 0.16, [255.0, 255.0, 255.0]),
+            (0.85, 0.18, 0.58, 0.14, [235.0, 245.0, 254.0]),
+            (0.50, 0.88, 0.65, 0.12, [255.0, 255.0, 255.0]),
         ]
     };
 
@@ -971,10 +957,12 @@ mod tests {
     #[test]
     fn backdrop_composite_alpha_is_opaque_when_dwm_disabled() {
         assert_eq!(
-            backdrop_composite_alpha(WinBackdrop::None, true, ThemeMode::Dark),
+            backdrop_composite_alpha(WinBackdrop::AppGlass, true, ThemeMode::Dark),
             255
         );
-        assert!(backdrop_composite_alpha(WinBackdrop::Acrylic, true, ThemeMode::Dark) < 255);
-        assert!(backdrop_composite_alpha(WinBackdrop::Mica, true, ThemeMode::Light) < 255);
+        assert_eq!(
+            backdrop_composite_alpha(WinBackdrop::AppGlass, true, ThemeMode::Light),
+            255
+        );
     }
 }
