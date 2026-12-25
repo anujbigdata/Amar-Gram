@@ -5,7 +5,6 @@ mod app;
 mod glass;
 mod icons;
 mod motion;
-mod reveal;
 mod theme;
 mod widgets;
 

@@ -10,8 +10,6 @@ use egui::{Color32, Context, Id, Rect};
 pub enum Curve {
     /// `cubic-bezier(0.23, 1, 0.32, 1)` — fast initial response, silky settle.
     EaseOutStrong,
-    /// `cubic-bezier(0.77, 0, 0.175, 1)` — smooth cross-dissolve / sliding transition.
-    EaseInOutStrong,
     /// iOS-style drawer / sheet motion (`cubic-bezier(0.32, 0.72, 0, 1)`).
     Drawer,
 }
@@ -21,7 +19,6 @@ impl Curve {
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::EaseOutStrong => cubic_bezier_y(0.23, 1.0, 0.32, 1.0, t),
-            Self::EaseInOutStrong => cubic_bezier_y(0.77, 0.0, 0.175, 1.0, t),
             Self::Drawer => cubic_bezier_y(0.32, 0.72, 0.0, 1.0, t),
         }
     }

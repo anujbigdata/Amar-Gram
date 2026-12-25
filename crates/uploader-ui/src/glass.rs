@@ -101,6 +101,8 @@ struct Inner {
     size: (u32, u32),
     scale: f32,
     theme: ThemeMode,
+    dark_wallpaper: Option<Vec<u8>>,
+    light_wallpaper: Option<Vec<u8>>,
     dirty: bool,
     content_changed: bool,
 }
@@ -254,6 +256,11 @@ impl Inner {
         scene.physics = true;
         scene.glass_on_glass = true;
 
+        let (dark_wallpaper, light_wallpaper) = match theme {
+            ThemeMode::Dark => (Some(pixels), None),
+            ThemeMode::Light => (None, Some(pixels)),
+        };
+
         let mut inner = Self {
             device: rs.device.clone(),
             queue: rs.queue.clone(),
@@ -279,6 +286,8 @@ impl Inner {
             size,
             scale,
             theme,
+            dark_wallpaper,
+            light_wallpaper,
             dirty: true,
             content_changed: true,
         };
@@ -322,6 +331,10 @@ impl Inner {
             self.texture_id,
         );
 
+        let (dark_wallpaper, light_wallpaper) = match self.theme {
+            ThemeMode::Dark => (Some(pixels), None),
+            ThemeMode::Light => (None, Some(pixels)),
+        };
         self.content = content;
         self.content_view = content_view;
         self.target = target;
@@ -330,6 +343,8 @@ impl Inner {
         self.display_view = display_view;
         self.size = size;
         self.scale = scale;
+        self.dark_wallpaper = dark_wallpaper;
+        self.light_wallpaper = light_wallpaper;
         self.dirty = true;
         self.content_changed = true;
     }
@@ -337,8 +352,13 @@ impl Inner {
     fn set_theme(&mut self, rs: &RenderState, theme: ThemeMode) {
         self.theme = theme;
         self.scene.appearance.dark = theme == ThemeMode::Dark;
-        let pixels = wallpaper(theme, self.size);
-        write_texture(&rs.queue, &self.content, self.size, &pixels);
+        let size = self.size;
+        let cached = match theme {
+            ThemeMode::Dark => &mut self.dark_wallpaper,
+            ThemeMode::Light => &mut self.light_wallpaper,
+        };
+        let pixels = cached.get_or_insert_with(|| wallpaper(theme, size));
+        write_texture(&rs.queue, &self.content, size, pixels);
         self.dirty = true;
         self.content_changed = true;
     }
