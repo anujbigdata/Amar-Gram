@@ -6,9 +6,9 @@
 # Local Telegram credentials and uploader state. These normally live in
 # %APPDATA%\AmarGram, but must never be committed if the app is run
 # from a repository or a portable folder.
-/config.json
-/session.json
-/session.json.corrupt
-/session.json.tmp
-/queue.json
+**/config.json
+**/session.json
+**/session.json.corrupt
+**/session.json.tmp
+**/queue.json
 
