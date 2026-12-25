@@ -74,6 +74,15 @@ impl SidebarTab {
             Self::Profile => Icon::User,
         }
     }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Contacts => 0,
+            Self::Messages => 1,
+            Self::Settings => 2,
+            Self::Profile => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +103,7 @@ impl WorkspaceTab {
 #[derive(Debug, Clone)]
 struct WorkspaceAnimState {
     last_sidebar_tab: SidebarTab,
+    outgoing_sidebar_tab: Option<SidebarTab>,
     sidebar_tab_dir: f32,
     last_folder: Option<i32>,
     last_workspace_tab: WorkspaceTab,
@@ -105,6 +115,7 @@ impl WorkspaceAnimState {
     fn new(initial_sidebar_tab: SidebarTab) -> Self {
         Self {
             last_sidebar_tab: initial_sidebar_tab,
+            outgoing_sidebar_tab: None,
             sidebar_tab_dir: 1.0,
             last_folder: None,
             last_workspace_tab: WorkspaceTab::Upload,
@@ -117,8 +128,10 @@ impl WorkspaceAnimState {
 #[derive(Debug, Clone)]
 struct DownloadPopupState {
     tracked_ids: Vec<u64>,
+    suppressed_ids: Vec<u64>,
     awaiting_since: Option<(Instant, u64)>,
     dismiss_at: Option<Instant>,
+    user_dismissed: bool,
     expanded: bool,
 }
 
@@ -126,8 +139,10 @@ impl Default for DownloadPopupState {
     fn default() -> Self {
         Self {
             tracked_ids: Vec::new(),
+            suppressed_ids: Vec::new(),
             awaiting_since: None,
             dismiss_at: None,
+            user_dismissed: false,
             expanded: true,
         }
     }
@@ -135,7 +150,9 @@ impl Default for DownloadPopupState {
 
 impl DownloadPopupState {
     fn note_requested(&mut self, resume_id: Option<u64>, downloads: &[DownloadItem], now: Instant) {
+        self.user_dismissed = false;
         self.dismiss_at = None;
+        self.suppressed_ids.clear();
         if let Some(id) = resume_id {
             if !self.tracked_ids.contains(&id) {
                 self.tracked_ids.push(id);
@@ -147,15 +164,34 @@ impl DownloadPopupState {
         }
     }
 
+    fn dismiss_now(&mut self, now: Instant) {
+        for id in &self.tracked_ids {
+            if !self.suppressed_ids.contains(id) {
+                self.suppressed_ids.push(*id);
+            }
+        }
+        self.user_dismissed = true;
+        self.awaiting_since = None;
+        self.dismiss_at = Some(now);
+    }
+
     fn sync(&mut self, downloads: &[DownloadItem], now: Instant) {
+        self.suppressed_ids.retain(|id| {
+            downloads
+                .iter()
+                .any(|d| d.id == *id && d.status != DownloadStatus::Completed)
+        });
+
         for item in downloads {
             if matches!(
                 item.status,
                 DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Waiting
             ) && !self.tracked_ids.contains(&item.id)
+                && !self.suppressed_ids.contains(&item.id)
             {
                 self.tracked_ids.push(item.id);
                 self.dismiss_at = None;
+                self.user_dismissed = false;
             }
         }
 
@@ -164,9 +200,11 @@ impl DownloadPopupState {
             for item in downloads {
                 if item.id > baseline_max_id {
                     saw_new = true;
+                    self.suppressed_ids.retain(|id| *id != item.id);
                     if !self.tracked_ids.contains(&item.id) {
                         self.tracked_ids.push(item.id);
                         self.dismiss_at = None;
+                        self.user_dismissed = false;
                     }
                 }
             }
@@ -180,6 +218,11 @@ impl DownloadPopupState {
 
         if self.tracked_ids.is_empty() {
             self.dismiss_at = None;
+            self.user_dismissed = false;
+            return;
+        }
+
+        if self.user_dismissed {
             return;
         }
 
@@ -206,6 +249,7 @@ impl DownloadPopupState {
         self.tracked_ids.clear();
         self.awaiting_since = None;
         self.dismiss_at = None;
+        self.user_dismissed = false;
     }
 
     fn is_ticking(&self) -> bool {
@@ -793,6 +837,7 @@ impl UploaderApp {
                     self.avatar_texture = None;
                     self.sidebar_tab = SidebarTab::Messages;
                     self.anim.last_sidebar_tab = SidebarTab::Messages;
+                    self.anim.outgoing_sidebar_tab = None;
                     self.download_popup = DownloadPopupState::default();
                 }
             }
@@ -2694,20 +2739,17 @@ impl UploaderApp {
                 .layout(Layout::top_down(Align::LEFT)),
         );
 
-        self.sidebar_top_header(&mut inner_ui, p);
-
         if self.sidebar_tab != self.anim.last_sidebar_tab {
-            let prev_idx = SidebarTab::ALL
-                .iter()
-                .position(|t| *t == self.anim.last_sidebar_tab)
-                .unwrap_or(1) as f32;
-            let next_idx = SidebarTab::ALL
-                .iter()
-                .position(|t| *t == self.sidebar_tab)
-                .unwrap_or(1) as f32;
-            self.anim.sidebar_tab_dir = if next_idx >= prev_idx { 1.0 } else { -1.0 };
+            let prev_tab = self.anim.last_sidebar_tab;
+            self.anim.outgoing_sidebar_tab = Some(prev_tab);
+            self.anim.sidebar_tab_dir = if self.sidebar_tab.index() > prev_tab.index() {
+                1.0
+            } else {
+                -1.0
+            };
             self.anim.last_sidebar_tab = self.sidebar_tab;
             motion::reset(inner_ui.ctx(), Id::unique("sidebar-tab-transition"));
+            inner_ui.ctx().request_repaint();
         }
 
         if self.selected_folder != self.anim.last_folder {
@@ -2715,61 +2757,12 @@ impl UploaderApp {
             motion::reset(inner_ui.ctx(), Id::unique("sidebar-folder-transition"));
         }
 
-        let has_search = matches!(
-            self.sidebar_tab,
-            SidebarTab::Messages | SidebarTab::Contacts
-        );
-        let search_t = motion::transition_bool(
-            inner_ui.ctx(),
-            Id::unique("sidebar-search-expand"),
-            has_search,
-            0.20,
-            Curve::EaseOutStrong,
-        );
-        if search_t > 0.01 {
-            let slot_h = 48.0 * search_t;
-            let (slot_rect, _) = inner_ui
-                .allocate_exact_size(vec2(inner_ui.available_width(), slot_h), Sense::hover());
-            let mut search_ui = inner_ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(slot_rect)
-                    .layout(Layout::top_down(Align::LEFT)),
-            );
-            search_ui.set_clip_rect(slot_rect.intersect(inner_ui.clip_rect()));
-            search_ui.multiply_opacity(search_t);
-            let hint = match self.sidebar_tab {
-                SidebarTab::Messages => "Search",
-                SidebarTab::Contacts => "Search contacts",
-                SidebarTab::Settings | SidebarTab::Profile => "",
-            };
-            let (search_response, search_rect) = widgets::pill_search_input_id(
-                &mut search_ui,
-                p,
-                "sidebar_search_edit",
-                &mut self.search,
-                hint,
-            );
-            self.workspace_glass.search_pill = if search_t > 0.85 {
-                Some(search_rect)
-            } else {
-                None
-            };
-            if self.sidebar_tab == SidebarTab::Messages
-                && search_response.lost_focus()
-                && search_ui.input(|i| i.key_pressed(egui::Key::Enter))
-            {
-                self.search_now();
-            }
-        } else {
-            self.workspace_glass.search_pill = None;
-        }
-
-        let tab_enter = motion::transition_enter(
+        let tab_t = motion::transition(
             inner_ui.ctx(),
             Id::unique("sidebar-tab-transition"),
             1.0,
             0.0,
-            0.22,
+            0.26,
             Curve::EaseOutStrong,
         );
         let folder_enter = motion::transition_enter(
@@ -2781,42 +2774,115 @@ impl UploaderApp {
             Curve::EaseOutStrong,
         );
 
-        // Extend lists right down behind the floating glass bottom dock
-        // (with bottom scroll padding so the last item clears the capsule).
+        self.sidebar_top_header(&mut inner_ui, p, tab_t);
+
+        // Fixed top and bottom geometry across all four tabs ensures left<->right
+        // tab switches never jump or wobble vertically.
         let scroll_top = inner_ui.cursor().top();
         let scroll_h = (card_rect.bottom() - 12.0 - scroll_top).max(96.0);
         let content_rect = egui::Rect::from_min_max(
             pos2(inner_rect.left(), scroll_top),
             pos2(inner_rect.right(), card_rect.bottom() - 12.0),
         );
-        let shift = vec2(
-            (1.0 - tab_enter) * 16.0 * self.anim.sidebar_tab_dir,
-            (1.0 - folder_enter) * 6.0,
-        );
+        let slide_clip_rect = egui::Rect::from_min_max(
+            pos2(card_rect.left() + 4.0, scroll_top),
+            pos2(card_rect.right() - 4.0, card_rect.bottom() - 12.0),
+        )
+        .intersect(inner_ui.clip_rect());
+
+        let travel = content_rect.width() + 12.0;
+        if tab_t < 0.995
+            && let Some(out_tab) = self.anim.outgoing_sidebar_tab
+        {
+            let out_offset = -travel * tab_t * self.anim.sidebar_tab_dir;
+            let out_alpha = (1.0 - tab_t * 0.65).clamp(0.0, 1.0);
+            let mut out_ui = inner_ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("sidebar-tab-layer", out_tab.index()))
+                    .max_rect(content_rect.translate(vec2(out_offset, 0.0)))
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            out_ui.set_clip_rect(slide_clip_rect);
+            out_ui.multiply_opacity(out_alpha);
+            self.render_sidebar_tab_view(&mut out_ui, p, out_tab, scroll_h, false);
+        } else {
+            self.anim.outgoing_sidebar_tab = None;
+        }
+
+        let in_offset = travel * (1.0 - tab_t) * self.anim.sidebar_tab_dir;
+        let folder_shift = (1.0 - folder_enter) * 6.0;
+        let in_alpha = (0.35 + 0.65 * tab_t) * (0.60 + 0.40 * folder_enter);
         let mut view_ui = inner_ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(content_rect.translate(shift))
+                .id_salt(("sidebar-tab-layer", self.sidebar_tab.index()))
+                .max_rect(content_rect.translate(vec2(in_offset, folder_shift)))
                 .layout(Layout::top_down(Align::LEFT)),
         );
-        view_ui.set_clip_rect(content_rect.intersect(inner_ui.clip_rect()));
-        view_ui.multiply_opacity((0.35 + 0.65 * tab_enter) * (0.60 + 0.40 * folder_enter));
-
-        match self.sidebar_tab {
-            SidebarTab::Contacts => self.sidebar_contacts_view(&mut view_ui, p, scroll_h),
-            SidebarTab::Messages => self.sidebar_messages_view(&mut view_ui, p, scroll_h),
-            SidebarTab::Settings => self.sidebar_settings_view(&mut view_ui, p, scroll_h),
-            SidebarTab::Profile => self.sidebar_profile_view(&mut view_ui, p, scroll_h),
-        }
+        view_ui.set_clip_rect(slide_clip_rect);
+        view_ui.multiply_opacity(in_alpha);
+        self.render_sidebar_tab_view(&mut view_ui, p, self.sidebar_tab, scroll_h, tab_t >= 0.88);
 
         let dock_rect = egui::Rect::from_min_max(
             pos2(card_rect.left() + 10.0, card_rect.bottom() - 64.0),
             pos2(card_rect.right() - 10.0, card_rect.bottom() - 10.0),
         );
         self.sidebar_bottom_dock(inner_ui.ctx(), p, dock_rect);
+        if self.sidebar_tab != self.anim.last_sidebar_tab {
+            inner_ui.ctx().request_repaint();
+        }
     }
 
-    fn sidebar_top_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let title = match self.sidebar_tab {
+    fn render_sidebar_tab_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        tab: SidebarTab,
+        scroll_h: f32,
+        settled: bool,
+    ) {
+        let mut draw_search = |ui: &mut egui::Ui, id_salt: &str, hint: &str, is_messages: bool| {
+            let (search_response, search_rect) =
+                widgets::pill_search_input_id(ui, p, id_salt, &mut self.search, hint);
+            if settled {
+                self.workspace_glass.search_pill = Some(search_rect);
+            }
+            if is_messages
+                && search_response.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                self.search_now();
+            }
+            ui.add_space(10.0);
+        };
+
+        match tab {
+            SidebarTab::Contacts => {
+                draw_search(ui, "sidebar_search_contacts", "Search contacts", false);
+                let list_h = (scroll_h - 48.0).max(60.0);
+                self.sidebar_contacts_view(ui, p, list_h);
+            }
+            SidebarTab::Messages => {
+                draw_search(ui, "sidebar_search_messages", "Search", true);
+                let list_h = (scroll_h - 48.0).max(60.0);
+                self.sidebar_messages_view(ui, p, list_h);
+            }
+            SidebarTab::Settings => {
+                if settled {
+                    self.workspace_glass.search_pill = None;
+                }
+                self.sidebar_settings_view(ui, p, scroll_h);
+            }
+            SidebarTab::Profile => {
+                if settled {
+                    self.workspace_glass.search_pill = None;
+                }
+                self.sidebar_profile_view(ui, p, scroll_h);
+            }
+        }
+    }
+
+    fn sidebar_tab_title(&self, tab: SidebarTab) -> String {
+        match tab {
             SidebarTab::Messages => self
                 .selected_folder
                 .and_then(|fid| self.snapshot.folders.iter().find(|f| f.id == fid))
@@ -2825,11 +2891,65 @@ impl UploaderApp {
             SidebarTab::Contacts => "Contacts".into(),
             SidebarTab::Settings => "Settings".into(),
             SidebarTab::Profile => "Profile".into(),
-        };
+        }
+    }
+
+    fn sidebar_top_header(&mut self, ui: &mut egui::Ui, p: &Palette, tab_t: f32) {
+        let title = self.sidebar_tab_title(self.sidebar_tab);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add(
+            let right_reserved = match self.sidebar_tab {
+                SidebarTab::Messages => 70.0,
+                SidebarTab::Contacts => 36.0,
+                SidebarTab::Settings | SidebarTab::Profile => 4.0,
+            };
+            let title_bounds = ui.available_rect_before_wrap();
+            let title_clip = egui::Rect::from_min_max(
+                title_bounds.min,
+                pos2(
+                    (title_bounds.right() - right_reserved).max(title_bounds.left() + 60.0),
+                    title_bounds.bottom(),
+                ),
+            );
+            let title_shift_range = 24.0;
+            let show_outgoing_title = tab_t < 0.995 && self.anim.outgoing_sidebar_tab.is_some();
+            if show_outgoing_title && let Some(out_tab) = self.anim.outgoing_sidebar_tab {
+                let out_title = self.sidebar_tab_title(out_tab);
+                let out_shift = -title_shift_range * tab_t * self.anim.sidebar_tab_dir;
+                let out_alpha = (1.0 - tab_t * 2.2).clamp(0.0, 1.0);
+                if out_alpha > 0.01 {
+                    let mut out_title_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(title_clip.translate(vec2(out_shift, 0.0)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    out_title_ui.set_clip_rect(title_clip.intersect(ui.clip_rect()));
+                    out_title_ui.multiply_opacity(out_alpha);
+                    out_title_ui.add(
+                        egui::Label::new(
+                            RichText::new(out_title)
+                                .font(theme::semibold(18.0))
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                }
+            }
+            let title_shift = (1.0 - tab_t) * title_shift_range * self.anim.sidebar_tab_dir;
+            let in_alpha = if show_outgoing_title {
+                ((tab_t - 0.28) / 0.72).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let mut title_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(title_clip.translate(vec2(title_shift, 0.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            title_ui.set_clip_rect(title_clip.intersect(ui.clip_rect()));
+            title_ui.multiply_opacity(in_alpha);
+            title_ui.add(
                 egui::Label::new(
                     RichText::new(title)
                         .font(theme::semibold(18.0))
@@ -2837,6 +2957,7 @@ impl UploaderApp {
                 )
                 .truncate(),
             );
+            ui.advance_cursor_after_rect(title_ui.min_rect().intersect(title_clip));
             if self.sidebar_tab == SidebarTab::Messages && self.filter != ChatFilter::All {
                 let chip_label = match self.filter {
                     ChatFilter::Groups => "Groups ×",
@@ -4080,6 +4201,7 @@ impl UploaderApp {
 
                     if resp.clicked() && self.sidebar_tab != tab {
                         self.sidebar_tab = tab;
+                        ui.ctx().request_repaint();
                         if tab == SidebarTab::Contacts
                             && self.snapshot.contacts.is_empty()
                             && !self.snapshot.contacts_loading
@@ -4650,11 +4772,18 @@ impl UploaderApp {
         let now = Instant::now();
         let should_show = self.download_popup.is_open(now);
         let anim_id = Id::unique("download-popup-anim");
-        let popup_t =
-            motion::transition_bool(ctx, anim_id, should_show, 0.22, Curve::EaseOutStrong);
-        if popup_t <= 0.01 {
+        let popup_t = motion::transition(
+            ctx,
+            anim_id,
+            if should_show { 1.0 } else { 0.0 },
+            0.0,
+            0.26,
+            Curve::EaseOutStrong,
+        );
+        if popup_t <= 0.005 {
             if !should_show && !self.download_popup.tracked_ids.is_empty() {
                 self.download_popup.settle_closed();
+                motion::reset(ctx, anim_id);
             }
             return;
         }
@@ -4672,7 +4801,10 @@ impl UploaderApp {
             })
             .collect();
         if tracked_items.is_empty() && self.download_popup.awaiting_since.is_none() {
-            self.download_popup.settle_closed();
+            if !should_show {
+                self.download_popup.settle_closed();
+                motion::reset(ctx, anim_id);
+            }
             return;
         }
 
@@ -4751,39 +4883,37 @@ impl UploaderApp {
         };
         let headline = if active_downloading > 0 {
             if queued > 0 {
-                format!(
-                    "Downloading {} (+{} queued)",
-                    files_word(active_downloading),
-                    queued
-                )
+                format!("Downloading {active_downloading} (+{queued})")
             } else {
-                format!("Downloading {}", files_word(active_downloading))
+                format!("Downloading {active_downloading}")
             }
         } else if queued > 0 {
-            format!("{} queued for download", files_word(queued))
+            format!("{queued} queued")
         } else if waiting > 0 && !self.snapshot.network_online {
-            "Offline · waiting to auto-resume".to_string()
+            "Offline · waiting".to_string()
         } else if waiting > 0 {
-            format!("Reconnecting {}…", files_word(waiting))
+            format!("Reconnecting {waiting}…")
         } else if paused > 0 {
-            format!("Paused · {}", files_word(paused))
+            format!("Paused ({paused})")
         } else if failed > 0 {
-            format!("{} failed · retry", files_word(failed))
+            format!("{failed} failed")
         } else if all_complete {
-            format!("{} downloaded", files_word(completed))
+            format!("{completed} downloaded")
         } else {
-            "Preparing download…".to_string()
+            "Preparing…".to_string()
         };
 
-        let popup_w = 408.0_f32.min((center_rect.width() - 32.0).max(268.0));
-        let y_shift = (1.0 - popup_t) * 18.0;
+        let target_w = 258.0_f32.min((center_rect.width() - 28.0).max(204.0));
+        let scale_factor = 0.94 + 0.06 * popup_t;
+        let popup_w = target_w * scale_factor;
+        let y_shift = (1.0 - popup_t) * 16.0;
         let bottom_clearance = if self.workspace_tab == WorkspaceTab::Upload {
-            56.0
+            54.0
         } else {
-            18.0
+            16.0
         };
         let anchor_pos = pos2(
-            center_rect.right() - 18.0,
+            center_rect.right() - 16.0,
             center_rect.bottom() - bottom_clearance + y_shift,
         );
 
@@ -4800,32 +4930,35 @@ impl UploaderApp {
             .show(ctx, |ui| {
                 ui.multiply_opacity(popup_t);
                 let frame_resp = theme::modal_frame(p)
-                    .inner_margin(Margin::symmetric(14, 12))
+                    .corner_radius(CornerRadius::same(13))
+                    .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(popup_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().interact_size.y = 18.0;
 
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
                             ui.painter()
-                                .circle_filled(dot_rect.center(), 4.0, dot_color);
+                                .circle_filled(dot_rect.center(), 3.0, dot_color);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(headline)
-                                        .font(theme::semibold(13.0))
+                                        .font(theme::semibold(11.5))
                                         .color(p.text),
                                 )
                                 .truncate(),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().item_spacing.x = 1.0;
                                 if widgets::icon_button_sized(
                                     ui,
                                     p,
                                     Icon::X,
                                     "Hide progress popup",
-                                    24.0,
+                                    20.0,
                                     p.muted,
                                 )
                                 .clicked()
@@ -4837,7 +4970,7 @@ impl UploaderApp {
                                     p,
                                     Icon::Folder,
                                     "Open downloads folder",
-                                    24.0,
+                                    20.0,
                                     p.muted,
                                 )
                                 .clicked()
@@ -4859,7 +4992,7 @@ impl UploaderApp {
                                     p,
                                     expand_icon,
                                     expand_tip,
-                                    24.0,
+                                    20.0,
                                     p.muted,
                                 )
                                 .clicked()
@@ -4868,28 +5001,26 @@ impl UploaderApp {
                                 }
                                 ui.label(
                                     RichText::new(percent_label)
-                                        .font(theme::tabular(14.5))
+                                        .font(theme::tabular(12.0))
                                         .color(if all_complete { p.success } else { p.text }),
                                 );
                             });
                         });
 
-                        ui.add_space(7.0);
+                        ui.add_space(4.0);
                         widgets::progress_smooth(
                             ui,
                             p,
                             Id::unique("download-popup-overview-prog"),
                             progress,
                             if all_complete { p.success } else { p.accent },
-                            5.5,
+                            3.5,
                             any_active,
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
 
                         let mut meta = format!(
-                            "{} of {} saved · {} / {}",
-                            completed,
-                            files_word(total),
+                            "{completed}/{total} saved · {} / {}",
                             format_bytes(downloaded_bytes),
                             format_bytes(total_bytes),
                         );
@@ -4898,9 +5029,7 @@ impl UploaderApp {
                         }
                         ui.add(
                             egui::Label::new(
-                                RichText::new(meta)
-                                    .font(theme::tabular(10.8))
-                                    .color(p.muted),
+                                RichText::new(meta).font(theme::tabular(9.8)).color(p.muted),
                             )
                             .truncate(),
                         );
@@ -4913,15 +5042,15 @@ impl UploaderApp {
                             Curve::EaseOutStrong,
                         );
                         if list_t > 0.02 && !tracked_items.is_empty() {
-                            ui.add_space(8.0 * list_t);
+                            ui.add_space(5.0 * list_t);
                             widgets::divider(ui, p);
-                            ui.add_space(6.0 * list_t);
-                            let max_h = 232.0 * list_t;
-                            if tracked_items.len() <= 3 && list_t >= 0.99 {
+                            ui.add_space(4.0 * list_t);
+                            let max_h = 74.0 * list_t;
+                            if tracked_items.len() <= 2 && list_t >= 0.99 {
                                 ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-                                    for (index, item) in tracked_items.iter().enumerate() {
-                                        if let Some(act) = download_row(ui, p, index, item) {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for item in &tracked_items {
+                                        if let Some(act) = download_popup_row(ui, p, item) {
                                             dl_action =
                                                 Some((item.id, item.dest_path.clone(), act));
                                         }
@@ -4935,9 +5064,9 @@ impl UploaderApp {
                                     .max_height(max_h)
                                     .show(ui, |ui| {
                                         ui.multiply_opacity(list_t);
-                                        ui.spacing_mut().item_spacing.y = 5.0;
-                                        for (index, item) in tracked_items.iter().enumerate() {
-                                            if let Some(act) = download_row(ui, p, index, item) {
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        for item in &tracked_items {
+                                            if let Some(act) = download_popup_row(ui, p, item) {
                                                 dl_action =
                                                     Some((item.id, item.dest_path.clone(), act));
                                             }
@@ -4949,7 +5078,7 @@ impl UploaderApp {
                 theme::paint_top_specular(
                     ui.painter(),
                     frame_resp.response.rect,
-                    16.0,
+                    13.0,
                     p.highlight,
                 );
             });
@@ -4961,7 +5090,8 @@ impl UploaderApp {
             self.open_download_folder();
         }
         if close_popup {
-            self.download_popup.settle_closed();
+            self.download_popup.dismiss_now(now);
+            ctx.request_repaint();
         }
         if let Some((download_id, path, act)) = dl_action {
             match act {
@@ -7406,15 +7536,14 @@ enum DownloadRowAction {
     Remove,
 }
 
-fn download_row(
+fn download_popup_row(
     ui: &mut egui::Ui,
     p: &Palette,
-    index: usize,
     item: &DownloadItem,
 ) -> Option<DownloadRowAction> {
     let mut action = None;
     let ctx = ui.ctx().clone();
-    let row_id = Id::unique(("download-row", item.id));
+    let row_id = Id::unique(("download-popup-row", item.id));
     let prev_hover = ctx
         .data(|d| d.get_temp::<bool>(row_id.with("hovered")))
         .unwrap_or(false);
@@ -7432,7 +7561,7 @@ fn download_row(
         motion::lerp_color(p.card, p.card_hover, hover_t)
     };
     let border = if item.status.is_active() {
-        motion::with_alpha(p.accent, if p.dark { 0.45 } else { 0.30 })
+        motion::with_alpha(p.accent, if p.dark { 0.42 } else { 0.28 })
     } else if item.status == DownloadStatus::Failed {
         motion::with_alpha(p.danger, 0.45)
     } else {
@@ -7447,121 +7576,34 @@ fn download_row(
         DownloadStatus::Failed => p.danger,
     };
 
+    let pct_text = format_percent_label(
+        item.downloaded,
+        item.size,
+        item.status == DownloadStatus::Completed,
+    );
+    let secondary_tint = motion::lerp_color(p.faint, p.muted, hover_t);
+
     let frame_resp = Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(12, 9))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(7, 4))
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (index_rect, _) = ui.allocate_exact_size(vec2(22.0, 42.0), Sense::hover());
-                ui.painter().text(
-                    index_rect.center(),
-                    Align2::CENTER_CENTER,
-                    format!("{:02}", index + 1),
-                    theme::tabular(10.5),
-                    if item.status.is_active() {
-                        p.accent
-                    } else {
-                        p.faint
-                    },
-                );
-
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let color = kind_color(item.kind, p);
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
-                ui.painter().rect_filled(
-                    icon_rect,
-                    CornerRadius::same(9),
-                    color.gamma_multiply(0.13),
-                );
-                icons::paint(
-                    ui.painter(),
-                    egui::Rect::from_center_size(icon_rect.center(), Vec2::splat(19.0)),
-                    kind_icon(item.kind),
-                    color,
-                    1.6,
-                );
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                icons::paint(ui.painter(), icon_rect, kind_icon(item.kind), color, 1.4);
 
-                let text_w = (ui.available_width() - 124.0).max(120.0);
-                ui.allocate_ui_with_layout(
-                    vec2(text_w, 42.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&item.file_name)
-                                    .font(theme::semibold(13.0))
-                                    .color(p.text),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(item.dest_path.display().to_string());
-
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(
-                                RichText::new(item.status.label())
-                                    .font(theme::semibold(10.5))
-                                    .color(status_color),
-                            );
-                            ui.label(RichText::new("·").size(10.5).color(p.faint));
-                            let mut details = format!(
-                                "{} · {}",
-                                transfer_bytes_summary(
-                                    item.downloaded,
-                                    item.size,
-                                    item.status == DownloadStatus::Completed
-                                ),
-                                item.kind.label()
-                            );
-                            if item.status.is_active() {
-                                if item.speed_bps > 1.0 {
-                                    details
-                                        .push_str(&format!(" · {}", format_speed(item.speed_bps)));
-                                }
-                                if let Some(eta) = item.eta_seconds() {
-                                    details.push_str(&format!(" · {}", format_eta(eta)));
-                                }
-                            } else if item.status == DownloadStatus::Waiting {
-                                details.push_str(" · auto-resume armed");
-                            } else if item.status == DownloadStatus::Paused && item.downloaded > 0 {
-                                details.push_str(" · progress saved");
-                            } else if item.status == DownloadStatus::Completed {
-                                details.push_str(" · saved to disk");
-                            }
-                            ui.add(
-                                egui::Label::new(RichText::new(details).size(10.5).color(p.muted))
-                                    .truncate(),
-                            );
-                        });
-                        widgets::progress_smooth(
-                            ui,
-                            p,
-                            row_id.with("prog"),
-                            item.progress(),
-                            status_color,
-                            4.0,
-                            item.status.is_active(),
-                        );
-                    },
-                );
-
-                let secondary_tint = motion::lerp_color(p.faint, p.muted, hover_t);
-                let pct_text = format_percent_label(
-                    item.downloaded,
-                    item.size,
-                    item.status == DownloadStatus::Completed,
-                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if widgets::icon_button_enabled(
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    if widgets::icon_button_sized(
                         ui,
                         p,
                         Icon::Trash,
                         "Remove",
-                        true,
+                        18.0,
                         secondary_tint,
                     )
                     .clicked()
@@ -7570,12 +7612,12 @@ fn download_row(
                     }
                     match item.status {
                         DownloadStatus::Completed => {
-                            if widgets::icon_button_enabled(
+                            if widgets::icon_button_sized(
                                 ui,
                                 p,
                                 Icon::Folder,
                                 "Show in folder",
-                                true,
+                                18.0,
                                 p.accent,
                             )
                             .clicked()
@@ -7586,17 +7628,18 @@ fn download_row(
                         DownloadStatus::Downloading
                         | DownloadStatus::Queued
                         | DownloadStatus::Waiting => {
-                            if widgets::icon_button_enabled(
+                            let tint = if item.status == DownloadStatus::Waiting {
+                                p.warning
+                            } else {
+                                p.accent
+                            };
+                            if widgets::icon_button_sized(
                                 ui,
                                 p,
                                 Icon::Pause,
                                 "Pause download",
-                                true,
-                                if item.status == DownloadStatus::Waiting {
-                                    p.warning
-                                } else {
-                                    p.accent
-                                },
+                                18.0,
+                                tint,
                             )
                             .clicked()
                             {
@@ -7614,7 +7657,7 @@ fn download_row(
                             } else {
                                 "Retry download"
                             };
-                            if widgets::icon_button_enabled(ui, p, icon, tip, true, p.warning)
+                            if widgets::icon_button_sized(ui, p, icon, tip, 18.0, p.warning)
                                 .clicked()
                             {
                                 action = Some(DownloadRowAction::Resume);
@@ -7622,28 +7665,32 @@ fn download_row(
                         }
                     }
                     ui.label(
-                        RichText::new(pct_text)
-                            .font(theme::tabular(11.5))
+                        RichText::new(&pct_text)
+                            .font(theme::tabular(9.8))
                             .color(status_color),
                     );
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.file_name)
+                                    .font(theme::semibold(10.8))
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(item.dest_path.display().to_string());
+                    });
                 });
             });
-            if let Some(error) = &item.error {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(30.0);
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                    icons::paint(ui.painter(), rect, Icon::Alert, p.danger, 1.3);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(truncate(error, 110))
-                                .size(10.5)
-                                .color(p.danger),
-                        )
-                        .truncate(),
-                    );
-                });
-            }
+            widgets::progress_smooth(
+                ui,
+                p,
+                row_id.with("prog"),
+                item.progress(),
+                status_color,
+                2.5,
+                item.status.is_active(),
+            );
         });
 
     let row_hovered = ui.rect_contains_pointer(frame_resp.response.rect);
@@ -8400,5 +8447,30 @@ mod tests {
         popup.sync(&next_batch, now + Duration::from_secs(2));
         assert!(popup.is_open(now + Duration::from_secs(2)));
         assert_eq!(popup.tracked_ids, vec![4]);
+
+        // Manual close preserves tracked_ids for smooth closing animation, and once
+        // settled closed, active batch IDs stay suppressed until a new download starts.
+        let t_close = now + Duration::from_secs(3);
+        popup.dismiss_now(t_close);
+        assert!(!popup.is_open(t_close));
+        assert_eq!(popup.tracked_ids, vec![4]);
+        popup.sync(&next_batch, t_close + Duration::from_millis(50));
+        assert!(!popup.is_open(t_close + Duration::from_millis(50)));
+        popup.settle_closed();
+        popup.sync(&next_batch, t_close + Duration::from_millis(300));
+        assert!(!popup.is_open(t_close + Duration::from_millis(300)));
+
+        // Triggering a new download clears manual dismiss and reopens.
+        popup.note_requested(None, &next_batch, t_close + Duration::from_millis(100));
+        let batch_5 = vec![
+            make_item(1, DownloadStatus::Completed),
+            make_item(2, DownloadStatus::Completed),
+            make_item(3, DownloadStatus::Completed),
+            make_item(4, DownloadStatus::Downloading),
+            make_item(5, DownloadStatus::Queued),
+        ];
+        popup.sync(&batch_5, t_close + Duration::from_millis(120));
+        assert!(popup.is_open(t_close + Duration::from_millis(120)));
+        assert_eq!(popup.tracked_ids, vec![4, 5]);
     }
 }
