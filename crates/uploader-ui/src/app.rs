@@ -302,6 +302,7 @@ impl UploaderApp {
         }
         use uploader_engine::{AccountInfo, ChatFolder, FolderIconKind};
         self.snapshot.auth = AuthState::Authenticated;
+        self.snapshot.api_id = 2_040_123;
         self.snapshot.connection = "Online".into();
         self.snapshot.network_online = true;
         self.snapshot.account = Some(AccountInfo {
@@ -2014,7 +2015,7 @@ impl UploaderApp {
         let mut filter_anchor = None;
         let rail_frame = Frame::new()
             .fill(if p.dark {
-                Color32::from_rgba_unmultiplied(0x0E, 0x13, 0x1D, 54)
+                Color32::from_rgba_unmultiplied(0x09, 0x0D, 0x16, 110)
             } else {
                 Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 52)
             })
@@ -2026,8 +2027,8 @@ impl UploaderApp {
             .show_separator_line(false)
             .frame(rail_frame)
             .show(ui, |ui| {
-                let badge_cutout = if p.dark {
-                    Color32::from_rgb(0x13, 0x19, 0x24)
+                let avatar_cutout = if p.dark {
+                    Color32::from_rgb(0x0E, 0x14, 0x20)
                 } else {
                     Color32::from_rgb(0xE8, 0xEE, 0xF5)
                 };
@@ -2070,7 +2071,7 @@ impl UploaderApp {
                         p.success
                     };
                     let dot_center = pos2(avatar_rect.right() - 6.0, avatar_rect.bottom() - 6.0);
-                    ui.painter().circle_filled(dot_center, 5.2, badge_cutout);
+                    ui.painter().circle_filled(dot_center, 5.2, avatar_cutout);
                     ui.painter().circle_filled(dot_center, 3.6, status_dot);
                     if avatar_resp
                         .on_hover_text(format!("{account_name} · Open settings"))
@@ -2121,7 +2122,6 @@ impl UploaderApp {
                                 total_unread,
                                 false,
                                 all_active,
-                                badge_cutout,
                             );
                             if let Some(active_r) = all_rect {
                                 if all_active {
@@ -2147,7 +2147,6 @@ impl UploaderApp {
                                     folder.unread_count,
                                     muted,
                                     is_active,
-                                    badge_cutout,
                                 ) {
                                     if is_active {
                                         self.workspace_glass.folder_active_pill =
@@ -2379,7 +2378,7 @@ impl UploaderApp {
                 self.workspace_glass.sidebar_panel = Some(card_rect);
 
                 let glass_fill = if p.dark {
-                    Color32::from_rgba_unmultiplied(0x16, 0x1D, 0x29, 52)
+                    Color32::from_rgba_unmultiplied(0x10, 0x15, 0x21, 112)
                 } else {
                     Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 60)
                 };
@@ -2851,6 +2850,7 @@ impl UploaderApp {
 
                 if let Some(account) = self.snapshot.account.clone() {
                     theme::nested_card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             widgets::avatar(ui, p, &account.name, 48.0);
                             ui.add_space(4.0);
@@ -2895,6 +2895,7 @@ impl UploaderApp {
                 }
 
                 theme::nested_card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     widgets::section_label(ui, p, "Liquid Glass & Theme");
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2938,6 +2939,7 @@ impl UploaderApp {
                 });
 
                 theme::nested_card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     widgets::section_label(ui, p, "Workspace");
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2985,8 +2987,8 @@ impl UploaderApp {
                     )
                     .on_hover_text(self.snapshot.download_dir.display().to_string());
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if widgets::secondary_button(
                             ui,
                             p,
@@ -3001,16 +3003,19 @@ impl UploaderApp {
                         if widgets::ghost_button(ui, p, "Data folder").clicked() {
                             self.open_data_folder();
                         }
-                        if widgets::ghost_button(ui, p, "About").clicked() {
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if widgets::ghost_button(ui, p, "About Amar Gram").clicked() {
                             self.help_open = true;
                         }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::danger_button(ui, p, "Sign out", true).clicked() {
+                                self.confirm_logout = true;
+                            }
+                        });
                     });
-                });
-
-                ui.horizontal(|ui| {
-                    if widgets::danger_button(ui, p, "Sign out", true).clicked() {
-                        self.confirm_logout = true;
-                    }
                 });
                 ui.add_space(74.0);
             });
@@ -3034,7 +3039,7 @@ impl UploaderApp {
                 ui.set_max_size(dock_rect.size());
 
                 let dock_fill = if p.dark {
-                    Color32::from_rgba_unmultiplied(0x16, 0x1D, 0x28, 62)
+                    Color32::from_rgba_unmultiplied(0x12, 0x18, 0x25, 138)
                 } else {
                     Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 72)
                 };
@@ -3113,16 +3118,16 @@ impl UploaderApp {
                         p.accent,
                         sel_t,
                     );
-                    let icon_center = pos2(draw_rect.center().x, draw_rect.top() + 14.5);
-                    icons::paint_centered(ui.painter(), icon_center, 16.5, tab.icon(), fg, 1.7);
+                    let icon_center = pos2(draw_rect.center().x, draw_rect.top() + 15.0);
+                    icons::paint_centered(ui.painter(), icon_center, 16.0, tab.icon(), fg, 1.7);
                     if tab == SidebarTab::Messages && unread_total > 0 {
                         widgets::paint_unread_badge_cutout(
                             ui.painter(),
                             p,
-                            pos2(icon_center.x + 12.5, icon_center.y - 5.5),
+                            pos2(icon_center.x + 13.5, icon_center.y - 7.5),
                             unread_total,
                             false,
-                            14.5,
+                            14.0,
                             None,
                         );
                     }
@@ -4150,7 +4155,7 @@ impl UploaderApp {
             p.warning
         };
         let pill_fill = if p.dark {
-            Color32::from_rgba_unmultiplied(0x16, 0x1D, 0x28, 60)
+            Color32::from_rgba_unmultiplied(0x12, 0x18, 0x25, 138)
         } else {
             Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 72)
         };
@@ -4232,7 +4237,7 @@ impl UploaderApp {
                     self.workspace_glass.inspector_panel = Some(card_rect);
                 }
                 let glass_fill = if p.dark {
-                    Color32::from_rgba_unmultiplied(0x16, 0x1D, 0x29, 52)
+                    Color32::from_rgba_unmultiplied(0x10, 0x15, 0x21, 112)
                 } else {
                     Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 60)
                 };
@@ -4271,11 +4276,11 @@ impl UploaderApp {
                                 }
                             });
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
 
                         let selected = inspector_selected;
                         let dest_card = theme::nested_card_frame(p)
-                            .inner_margin(Margin::same(11))
+                            .inner_margin(Margin::same(9))
                             .show(ui, |ui| {
  ui.set_min_width(ui.available_width());
  match &selected {
@@ -4393,7 +4398,7 @@ impl UploaderApp {
                             }
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(7.0);
                         widgets::section_label(ui, p, "Delivery mode");
                         ui.add_space(5.0);
                         let current_mode = self.snapshot.settings.mode;
@@ -4567,11 +4572,11 @@ impl UploaderApp {
                             );
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(7.0);
                         widgets::section_label(ui, p, "Transfer preferences");
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         let prefs_card = theme::nested_card_frame(p)
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .inner_margin(Margin::symmetric(11, 8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -4595,9 +4600,9 @@ impl UploaderApp {
                                         .color(p.faint),
                                 );
 
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
                                 widgets::divider(ui, p);
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
 
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
@@ -4621,9 +4626,9 @@ impl UploaderApp {
                                     });
                                 });
 
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
                                 widgets::divider(ui, p);
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
 
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -4662,11 +4667,11 @@ impl UploaderApp {
                             p.highlight,
                         );
 
-                        ui.add_space(10.0);
+                        ui.add_space(7.0);
                         widgets::section_label(ui, p, "Default caption");
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         let caption_response =
-                            widgets::caption_field(ui, &mut self.caption_draft, 64.0);
+                            widgets::caption_field(ui, &mut self.caption_draft, 50.0);
                         if caption_response.changed() {
                             self.caption_dirty_at = Some(Instant::now());
                         }
@@ -4692,9 +4697,9 @@ impl UploaderApp {
                             });
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(7.0);
                         widgets::section_label(ui, p, "Session");
-                        ui.add_space(5.0);
+                        ui.add_space(4.0);
                         if let Some(account) = self.snapshot.account.clone() {
                             ui.horizontal(|ui| {
                                 widgets::avatar(ui, p, &account.name, 30.0);
@@ -4708,15 +4713,20 @@ impl UploaderApp {
                                         )
                                         .truncate(),
                                     );
+                                    let session_sub = if self.snapshot.api_id > 0 {
+                                        format!("API ID {}", self.snapshot.api_id)
+                                    } else {
+                                        "Telegram session".to_string()
+                                    };
                                     ui.label(
-                                        RichText::new(format!("API ID {}", self.snapshot.api_id))
+                                        RichText::new(session_sub)
                                             .font(theme::tabular(10.0))
                                             .color(p.muted),
                                     );
                                 });
                             });
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if widgets::ghost_button(ui, p, "Open data folder").clicked() {
                                 self.open_data_folder();
@@ -4725,7 +4735,6 @@ impl UploaderApp {
                                 self.confirm_logout = true;
                             }
                         });
-                        ui.add_space(8.0);
                     });
             });
     }
@@ -5342,7 +5351,6 @@ fn folder_rail_item(
     unread_count: u32,
     muted: bool,
     active: bool,
-    badge_cutout: Color32,
 ) -> Option<egui::Rect> {
     let width = 68.0;
     let label_galley = ui.painter().layout(
@@ -5408,15 +5416,14 @@ fn folder_rail_item(
     icons::paint_centered(painter, icon_center, 21.0, icon, fg, 1.75);
 
     if unread_count > 0 {
-        let halo = motion::lerp_color(badge_cutout, p.card_active, sel_t * 0.25);
         widgets::paint_unread_badge_cutout(
             painter,
             p,
-            pos2(icon_center.x + 15.0, icon_center.y - 10.0),
+            pos2(icon_center.x + 15.0, icon_center.y - 10.5),
             unread_count,
             muted,
-            15.5,
-            Some(halo),
+            15.0,
+            None,
         );
     }
 

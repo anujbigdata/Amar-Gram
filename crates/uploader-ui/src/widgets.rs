@@ -551,7 +551,7 @@ pub fn pill_search_input_id(
 
     let radius = CornerRadius::same(19);
     let well_fill = if p.dark {
-        Color32::from_rgba_unmultiplied(0x0E, 0x13, 0x1C, 68)
+        Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x1A, 138)
     } else {
         Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 96)
     };
@@ -690,14 +690,23 @@ pub fn paint_unread_badge_cutout(
     }
     let bg = if muted {
         if p.dark {
-            Color32::from_rgba_unmultiplied(0x63, 0x6E, 0x80, 224)
+            Color32::from_rgba_unmultiplied(0x52, 0x5D, 0x6F, 232)
         } else {
-            Color32::from_rgba_unmultiplied(0x8D, 0x99, 0xAA, 232)
+            Color32::from_rgba_unmultiplied(0x8D, 0x99, 0xAA, 236)
         }
     } else {
         p.accent
     };
-    painter.rect_filled(rect, CornerRadius::same((height * 0.5) as u8), bg);
+    let radius = CornerRadius::same((height * 0.5) as u8);
+    painter.rect_filled(rect, radius, bg);
+    if cutout_color.is_none() {
+        let rim = if p.dark {
+            Color32::from_rgba_unmultiplied(0x0D, 0x12, 0x1B, 175)
+        } else {
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 195)
+        };
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, rim), StrokeKind::Outside);
+    }
     painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }
 

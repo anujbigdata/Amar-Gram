@@ -63,13 +63,13 @@ pub struct Palette {
 
 pub const DARK: Palette = Palette {
     dark: true,
-    // Translucent deep slate glass layers so Liquid Glass + Windows Acrylic breathe underneath.
-    bg: rgba(0x13, 0x17, 0x20, 24),
-    panel: rgba(0x1B, 0x21, 0x2C, 96),
-    card: rgba(0x1E, 0x26, 0x33, 66),
-    card_hover: rgba(0x2B, 0x35, 0x47, 134),
-    card_active: rgba(0x35, 0x42, 0x58, 168),
-    input: rgba(0x11, 0x15, 0x1E, 128),
+    // Deep obsidian translucent glass layers so Liquid Glass + Windows Acrylic keep rich dark contrast.
+    bg: rgba(0x09, 0x0D, 0x15, 118),
+    panel: rgba(0x11, 0x16, 0x22, 134),
+    card: rgba(0x15, 0x1C, 0x2A, 116),
+    card_hover: rgba(0x21, 0x2B, 0x3E, 172),
+    card_active: rgba(0x2B, 0x37, 0x50, 198),
+    input: rgba(0x0C, 0x11, 0x1B, 172),
     stroke: rgba(0xFF, 0xFF, 0xFF, 26),
     stroke_strong: rgba(0xFF, 0xFF, 0xFF, 52),
     highlight: rgba(0xFF, 0xFF, 0xFF, 48),
@@ -335,7 +335,7 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
 /// dedicated `liquid-rust` slab behind each sub-section.
 pub fn nested_card_frame(p: &Palette) -> egui::Frame {
     let fill = if p.dark {
-        rgba(0x23, 0x2C, 0x3B, 98)
+        rgba(0x19, 0x21, 0x30, 136)
     } else {
         rgba(0xFF, 0xFF, 0xFF, 118)
     };

@@ -131,7 +131,7 @@ impl GlassBackdrop {
         slot: egui::layers::ShapeIdx,
     ) {
         let painter = ctx.layer_painter(egui::LayerId::background());
-        let composite_alpha = backdrop_composite_alpha(backdrop, authenticated);
+        let composite_alpha = backdrop_composite_alpha(backdrop, authenticated, theme);
 
         let Some(rs) = self.render_state.clone() else {
             let fallback = if backdrop == WinBackdrop::None {
@@ -176,7 +176,9 @@ impl GlassBackdrop {
         inner.scene.appearance = Appearance {
             dark: theme == ThemeMode::Dark,
             transparency: if authenticated {
-                if theme == ThemeMode::Dark { 0.56 } else { 0.40 }
+                if theme == ThemeMode::Dark { 0.78 } else { 0.40 }
+            } else if theme == ThemeMode::Dark {
+                0.70
             } else {
                 0.48
             },
@@ -206,23 +208,25 @@ impl GlassBackdrop {
     }
 }
 
-pub(crate) fn backdrop_composite_alpha(backdrop: WinBackdrop, authenticated: bool) -> u8 {
+pub(crate) fn backdrop_composite_alpha(
+    backdrop: WinBackdrop,
+    authenticated: bool,
+    theme: ThemeMode,
+) -> u8 {
     match backdrop {
         WinBackdrop::None => 255,
-        WinBackdrop::Acrylic => {
-            if authenticated {
-                156
-            } else {
-                182
-            }
-        }
-        WinBackdrop::Mica | WinBackdrop::TabbedMica => {
-            if authenticated {
-                172
-            } else {
-                196
-            }
-        }
+        WinBackdrop::Acrylic => match (theme, authenticated) {
+            (ThemeMode::Dark, true) => 216,
+            (ThemeMode::Dark, false) => 224,
+            (ThemeMode::Light, true) => 172,
+            (ThemeMode::Light, false) => 190,
+        },
+        WinBackdrop::Mica | WinBackdrop::TabbedMica => match (theme, authenticated) {
+            (ThemeMode::Dark, true) => 226,
+            (ThemeMode::Dark, false) => 232,
+            (ThemeMode::Light, true) => 186,
+            (ThemeMode::Light, false) => 202,
+        },
     }
 }
 
@@ -622,17 +626,30 @@ fn material_for_style(style: SlabStyle) -> Material {
             },
             ..Material::regular()
         },
-        SlabStyle::ClearBar => Material {
-            frost: 5.5,
-            refraction: 0.90,
-            depth: 30.0,
-            dispersion: 0.28,
-            specular: 0.44,
-            splay: 0.28,
-            rim: 0.18,
-            hairline: 0.22,
-            ..Material::clear_bar()
-        },
+        SlabStyle::ClearBar => {
+            let base = Material::clear_bar();
+            Material {
+                frost: 5.5,
+                refraction: 0.90,
+                depth: 30.0,
+                dispersion: 0.28,
+                specular: 0.44,
+                splay: 0.28,
+                rim: 0.18,
+                hairline: 0.22,
+                // Override `Material::clear_bar()`'s mid-grey `luminance: 0.6` dark tone
+                // so Dark mode search pills, docks, and status pills remain rich dark glass.
+                dark_tone: liquid_rust::Tone {
+                    lift: 0.0,
+                    luminance: 0.16,
+                    luminance_mix: 0.24,
+                    lighten: 0.0,
+                    darken_to: 0.05,
+                    darken: 0.45,
+                },
+                ..base
+            }
+        }
         SlabStyle::ActiveTint {
             color,
             frost,
@@ -804,7 +821,7 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
     let min_dim = wf.min(hf).max(1.0);
     let dark = mode == ThemeMode::Dark;
     let base = if dark {
-        [0x13, 0x18, 0x22]
+        [0x0A, 0x0E, 0x16]
     } else {
         [0xEC, 0xF1, 0xF8]
     };
@@ -812,11 +829,11 @@ fn wallpaper(mode: ThemeMode, size: (u32, u32)) -> Vec<u8> {
     // refracts crisp emerald, azure, and slate gradients at its beveled edges.
     let glows: &[(f32, f32, f32, f32, [f32; 3])] = if dark {
         &[
-            (0.08, 0.14, 0.56, 0.36, [44.0, 128.0, 232.0]),
-            (0.18, 0.90, 0.44, 0.32, [46.0, 196.0, 94.0]),
-            (0.88, 0.22, 0.54, 0.26, [118.0, 92.0, 232.0]),
-            (0.90, 0.80, 0.46, 0.30, [44.0, 184.0, 92.0]),
-            (0.48, 0.52, 0.65, 0.14, [56.0, 139.0, 253.0]),
+            (0.08, 0.14, 0.56, 0.26, [34.0, 108.0, 214.0]),
+            (0.18, 0.90, 0.44, 0.24, [34.0, 168.0, 82.0]),
+            (0.88, 0.22, 0.54, 0.20, [94.0, 74.0, 206.0]),
+            (0.90, 0.80, 0.46, 0.22, [34.0, 158.0, 82.0]),
+            (0.48, 0.52, 0.65, 0.10, [44.0, 114.0, 218.0]),
         ]
     } else {
         &[
@@ -953,8 +970,11 @@ mod tests {
 
     #[test]
     fn backdrop_composite_alpha_is_opaque_when_dwm_disabled() {
-        assert_eq!(backdrop_composite_alpha(WinBackdrop::None, true), 255);
-        assert!(backdrop_composite_alpha(WinBackdrop::Acrylic, true) < 255);
-        assert!(backdrop_composite_alpha(WinBackdrop::Mica, true) < 255);
+        assert_eq!(
+            backdrop_composite_alpha(WinBackdrop::None, true, ThemeMode::Dark),
+            255
+        );
+        assert!(backdrop_composite_alpha(WinBackdrop::Acrylic, true, ThemeMode::Dark) < 255);
+        assert!(backdrop_composite_alpha(WinBackdrop::Mica, true, ThemeMode::Light) < 255);
     }
 }

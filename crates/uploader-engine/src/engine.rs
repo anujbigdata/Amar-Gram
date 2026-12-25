@@ -120,6 +120,7 @@ struct Engine {
     account_switched: bool,
     peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
     contact_peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
+    call_peer_refs: Arc<Mutex<HashMap<i64, PeerRef>>>,
     login_token: Option<LoginToken>,
     password_token: Option<PasswordToken>,
     next_id: u64,
@@ -170,6 +171,7 @@ impl Engine {
         let session_slot = Arc::new(Mutex::new(None));
         let peer_refs = Arc::new(Mutex::new(HashMap::new()));
         let contact_peer_refs = Arc::new(Mutex::new(HashMap::new()));
+        let call_peer_refs = Arc::new(Mutex::new(HashMap::new()));
         let cancel_tokens = Arc::new(Mutex::new(HashMap::new()));
         let progress = Arc::new(Mutex::new(HashMap::new()));
         let wake = Arc::new(Notify::new());
@@ -245,6 +247,7 @@ impl Engine {
             account_switched: false,
             peer_refs,
             contact_peer_refs,
+            call_peer_refs,
             login_token: None,
             password_token: None,
             next_id,
@@ -410,6 +413,7 @@ impl Engine {
                         &self.state,
                         &self.peer_refs,
                         &self.contact_peer_refs,
+                        &self.call_peer_refs,
                         &self.target_slot,
                         chats,
                         folders,
@@ -584,6 +588,7 @@ impl Engine {
                 self.target_slot.lock().take();
                 self.peer_refs.lock().clear();
                 self.contact_peer_refs.lock().clear();
+                self.call_peer_refs.lock().clear();
                 self.notify();
             }
             Err(error) => {
@@ -623,6 +628,7 @@ impl Engine {
         self.target_slot.lock().take();
         self.peer_refs.lock().clear();
         self.contact_peer_refs.lock().clear();
+        self.call_peer_refs.lock().clear();
         *self.chat_files_cursor.lock() = ChatFilesCursor::default();
         self.chat_files_request_id.fetch_add(1, Ordering::Relaxed);
         self.global_search_request_id
@@ -734,6 +740,7 @@ impl Engine {
         let notifier = Arc::clone(&self.notifier);
         let peer_refs = Arc::clone(&self.peer_refs);
         let contact_peer_refs = Arc::clone(&self.contact_peer_refs);
+        let call_peer_refs = Arc::clone(&self.call_peer_refs);
         let target_slot = Arc::clone(&self.target_slot);
         let self_peer = self.self_peer;
         tokio::spawn(async move {
@@ -753,6 +760,7 @@ impl Engine {
                         &state,
                         &peer_refs,
                         &contact_peer_refs,
+                        &call_peer_refs,
                         &target_slot,
                         chats,
                         folders,
@@ -844,7 +852,7 @@ impl Engine {
         let state = Arc::clone(&self.state);
         let notifier = Arc::clone(&self.notifier);
         let peer_refs = Arc::clone(&self.peer_refs);
-        let contact_peer_refs = Arc::clone(&self.contact_peer_refs);
+        let call_peer_refs = Arc::clone(&self.call_peer_refs);
         tokio::spawn(async move {
             {
                 let mut state = state.write();
@@ -859,22 +867,14 @@ impl Engine {
             notifier.notify();
             match gather_calls(&client).await {
                 Ok((calls, call_refs)) => {
-                    let mut state = state.write();
-                    if state.auth.is_authenticated()
-                        && state.account.as_ref().map(|account| account.id) == Some(account_id)
-                    {
-                        {
-                            let mut prefs = peer_refs.lock();
-                            let mut cprefs = contact_peer_refs.lock();
-                            for (id, peer_ref) in call_refs {
-                                prefs.entry(id).or_insert(peer_ref);
-                                cprefs.entry(id).or_insert(peer_ref);
-                            }
-                        }
-                        state.calls = calls;
-                        state.calls_loading = false;
-                        state.calls_error = None;
-                    }
+                    install_calls(
+                        &state,
+                        &peer_refs,
+                        &call_peer_refs,
+                        calls,
+                        call_refs,
+                        Some(account_id),
+                    );
                 }
                 Err(error) => {
                     let mut state = state.write();
@@ -1186,6 +1186,7 @@ impl Engine {
         }
         self.peer_refs.lock().clear();
         self.contact_peer_refs.lock().clear();
+        self.call_peer_refs.lock().clear();
         self.target_slot.lock().take();
         self.notify();
 
@@ -1393,6 +1394,7 @@ impl Engine {
         self.target_slot.lock().take();
         self.peer_refs.lock().clear();
         self.contact_peer_refs.lock().clear();
+        self.call_peer_refs.lock().clear();
         *self.chat_files_cursor.lock() = ChatFilesCursor::default();
         self.chat_files_request_id.fetch_add(1, Ordering::Relaxed);
         self.global_search_request_id
@@ -1452,6 +1454,15 @@ impl Engine {
         self.notify();
     }
 
+    fn resolve_peer_ref(&self, chat_id: i64) -> Option<PeerRef> {
+        self.peer_refs
+            .lock()
+            .get(&chat_id)
+            .copied()
+            .or_else(|| self.contact_peer_refs.lock().get(&chat_id).copied())
+            .or_else(|| self.call_peer_refs.lock().get(&chat_id).copied())
+    }
+
     async fn select_target(&mut self, chat_id: i64) {
         // The active job captures its destination when it starts. Allowing a
         // change mid-run would silently send the remaining files elsewhere.
@@ -1466,13 +1477,7 @@ impl Engine {
             self.set_error("Pause uploads before changing the destination");
             return;
         }
-        let Some(peer_ref) = self
-            .peer_refs
-            .lock()
-            .get(&chat_id)
-            .copied()
-            .or_else(|| self.contact_peer_refs.lock().get(&chat_id).copied())
-        else {
+        let Some(peer_ref) = self.resolve_peer_ref(chat_id) else {
             self.set_error("That chat is not available yet. Refresh your chat list.");
             return;
         };
@@ -1584,13 +1589,7 @@ impl Engine {
             self.set_error("Connect to Telegram first");
             return;
         };
-        let Some(peer) = self
-            .peer_refs
-            .lock()
-            .get(&chat_id)
-            .copied()
-            .or_else(|| self.contact_peer_refs.lock().get(&chat_id).copied())
-        else {
+        let Some(peer) = self.resolve_peer_ref(chat_id) else {
             return;
         };
         let query = clean_display_text(&query);
@@ -1814,9 +1813,7 @@ impl Engine {
             self.set_error("Sign in before downloading files");
             return;
         }
-        if self.peer_refs.lock().get(&chat_id).is_none()
-            && self.contact_peer_refs.lock().get(&chat_id).is_none()
-        {
+        if self.resolve_peer_ref(chat_id).is_none() {
             self.set_error("That chat is not available yet");
             return;
         }
@@ -2753,10 +2750,12 @@ struct DialogMeta {
     is_contact: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_dialogs(
     state: &Arc<RwLock<EngineSnapshot>>,
     peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
     contact_peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
+    call_peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
     target_slot: &Arc<Mutex<Option<Target>>>,
     chats: Vec<(ChatSummary, PeerRef)>,
     folders: Vec<ChatFolder>,
@@ -2780,6 +2779,9 @@ fn install_dialogs(
         return;
     }
     for (id, peer_ref) in contact_peer_refs.lock().iter() {
+        refs.entry(*id).or_insert(*peer_ref);
+    }
+    for (id, peer_ref) in call_peer_refs.lock().iter() {
         refs.entry(*id).or_insert(*peer_ref);
     }
     *peer_refs.lock() = refs;
@@ -2829,6 +2831,30 @@ fn install_contacts(
     state.contacts = summaries;
     state.contacts_loading = false;
     state.contacts_error = None;
+}
+
+fn install_calls(
+    state: &Arc<RwLock<EngineSnapshot>>,
+    peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
+    call_peer_refs: &Arc<Mutex<HashMap<i64, PeerRef>>>,
+    calls: Vec<CallSummary>,
+    call_refs: Vec<(i64, PeerRef)>,
+    expected_account: Option<i64>,
+) {
+    let c_refs: HashMap<i64, PeerRef> = call_refs.into_iter().collect();
+    let mut state = state.write();
+    if !state.auth.is_authenticated()
+        || state.account.as_ref().map(|account| account.id) != expected_account
+    {
+        return;
+    }
+    peer_refs
+        .lock()
+        .extend(c_refs.iter().map(|(k, v)| (*k, *v)));
+    *call_peer_refs.lock() = c_refs;
+    state.calls = calls;
+    state.calls_loading = false;
+    state.calls_error = None;
 }
 
 fn created_channel_id(updates: &tl::enums::Updates) -> Option<i64> {
@@ -3629,8 +3655,7 @@ async fn fetch_global_files(
             let Some(chat_id) = peer_chat_key(&msg.peer_id) else {
                 continue;
             };
-            // collect_dialogs skips regular User DMs, so skip unindexed User DM
-            // search hits that cannot be opened as a destination chat.
+            // Skip unindexed User DM search hits that are not present in dialogs/titles.
             if matches!(msg.peer_id, tl::enums::Peer::User(_)) && !titles.contains_key(&chat_id) {
                 continue;
             }
@@ -4567,5 +4592,89 @@ mod tests {
             &HashSet::new(),
             &excluded
         ));
+    }
+
+    #[test]
+    fn install_contacts_and_dialogs_preserve_non_contact_call_peer_refs() {
+        use grammers_client::session::types::PeerAuth;
+
+        let state = Arc::new(RwLock::new(EngineSnapshot {
+            auth: AuthState::Authenticated,
+            account: Some(AccountInfo {
+                id: 10,
+                name: "Tester".into(),
+                username: None,
+                phone: None,
+            }),
+            ..EngineSnapshot::default()
+        }));
+        let peer_refs = Arc::new(Mutex::new(HashMap::new()));
+        let contact_peer_refs = Arc::new(Mutex::new(HashMap::new()));
+        let call_peer_refs = Arc::new(Mutex::new(HashMap::new()));
+        let target_slot = Arc::new(Mutex::new(None));
+
+        let call_pid = PeerId::user(9001).unwrap();
+        let call_key = chat_key(call_pid);
+        let call_ref = PeerRef {
+            id: call_pid,
+            auth: PeerAuth::from_hash(111),
+        };
+        let contact_pid = PeerId::user(9002).unwrap();
+        let contact_key = chat_key(contact_pid);
+        let contact_ref = PeerRef {
+            id: contact_pid,
+            auth: PeerAuth::from_hash(222),
+        };
+
+        install_calls(
+            &state,
+            &peer_refs,
+            &call_peer_refs,
+            vec![CallSummary {
+                message_id: 1,
+                peer_id: call_key,
+                peer_name: "Caller".into(),
+                username: None,
+                video: false,
+                direction: CallDirection::Incoming,
+                duration_secs: Some(30),
+                date_unix: 1000,
+            }],
+            vec![(call_key, call_ref)],
+            Some(10),
+        );
+        install_contacts(
+            &state,
+            &peer_refs,
+            &contact_peer_refs,
+            vec![(
+                ContactSummary {
+                    id: contact_key,
+                    name: "Contact".into(),
+                    username: None,
+                    phone: None,
+                    is_mutual: true,
+                    is_bot: false,
+                    online: true,
+                    status_text: "Online".into(),
+                },
+                contact_ref,
+            )],
+            Some(10),
+        );
+        install_dialogs(
+            &state,
+            &peer_refs,
+            &contact_peer_refs,
+            &call_peer_refs,
+            &target_slot,
+            Vec::new(),
+            Vec::new(),
+            Some(10),
+        );
+
+        let refs = peer_refs.lock();
+        assert_eq!(refs.get(&call_key), Some(&call_ref));
+        assert_eq!(refs.get(&contact_key), Some(&contact_ref));
     }
 }
