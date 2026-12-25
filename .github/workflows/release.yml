@@ -1,0 +1,99 @@
+name: Release
+
+# Fully automated release publishing, triggered by pushing a version tag:
+#
+#   1. Bump the workspace version in Cargo.toml on dev and merge dev -> main.
+#   2. Tag the merge commit on main (e.g. v0.1.5) and push the tag.
+#
+# This workflow then verifies the tag matches Cargo.toml and points at a
+# commit on main, reruns fmt/test/clippy, builds the portable zip and the
+# MSI installer with the existing packaging scripts, and publishes a
+# GitHub Release (notes auto-generated from merged PRs) with all four
+# assets: zip, zip checksum, MSI, MSI checksum.
+#
+# Re-running the workflow updates the same release and its assets.
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: build and publish release
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnullvm
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches Cargo version and is on main
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $expected = $tag.TrimStart('v')
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\]\s*.*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not read the workspace version from Cargo.toml"
+          }
+          if ($Matches[1] -ne $expected) {
+            throw "Tag $tag does not match Cargo.toml workspace version $($Matches[1])"
+          }
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tag $tag does not point at a commit on main"
+          }
+          Write-Host "Tag $tag verified against Cargo.toml $($Matches[1]) on main"
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: winget install --id WiXToolset.WiXCLI -e --accept-package-agreements --accept-source-agreements --silent --disable-interactivity
+
+      - name: Build portable zip
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-portable.ps1 -Target x86_64-pc-windows-gnullvm
+
+      - name: Build MSI installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\installer\build-installer.ps1 -SkipBuild -Target x86_64-pc-windows-gnullvm
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Amar Gram ${{ github.ref_name }} - Portable Windows 11 (x64)
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            dist/Amar-Gram-${{ github.ref_name }}-windows-x64-setup.msi
+            dist/Amar-Gram-${{ github.ref_name }}-windows-x64-setup.msi.sha256
+            dist/Amar-Gram-${{ github.ref_name }}-windows-x64-portable.zip
+            dist/Amar-Gram-${{ github.ref_name }}-windows-x64-portable.zip.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
