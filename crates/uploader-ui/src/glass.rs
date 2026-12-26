@@ -17,8 +17,8 @@ const LOGIN_RADIUS: f32 = 18.0;
 const WORKSPACE_PANEL_RADIUS: f32 = 18.0;
 const WORKSPACE_CARD_RADIUS: f32 = 16.0;
 const FOLDER_PILL_RADIUS: f32 = 14.0;
-/// Cap on the backdrop's pixel budget so resizing stays fast even at 4K.
-const MAX_BACKDROP_PIXELS: u64 = 2_200_000;
+/// Cap on the backdrop's pixel budget so resizing & VRAM stay compact even at 4K.
+const MAX_BACKDROP_PIXELS: u64 = 800_000;
 const MAX_WORKSPACE_CARDS: usize = 8;
 
 /// Last laid-out sign-in card, in points.
@@ -31,7 +31,6 @@ pub struct LoginLayout {
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceGlassLayout {
     pub sidebar_panel: Option<egui::Rect>,
-    pub inspector_panel: Option<egui::Rect>,
     pub folder_active_pill: Option<egui::Rect>,
     pub search_pill: Option<egui::Rect>,
     pub tab_capsule: Option<egui::Rect>,
@@ -80,7 +79,6 @@ struct Inner {
 
     login: ManagedSlab,
     sidebar_panel: ManagedSlab,
-    inspector_panel: ManagedSlab,
     folder_active_pill: ManagedSlab,
     search_pill: ManagedSlab,
     tab_capsule: ManagedSlab,
@@ -101,8 +99,6 @@ struct Inner {
     size: (u32, u32),
     scale: f32,
     theme: ThemeMode,
-    dark_wallpaper: Option<Vec<u8>>,
-    light_wallpaper: Option<Vec<u8>>,
     dirty: bool,
     content_changed: bool,
 }
@@ -256,11 +252,6 @@ impl Inner {
         scene.physics = true;
         scene.glass_on_glass = true;
 
-        let (dark_wallpaper, light_wallpaper) = match theme {
-            ThemeMode::Dark => (Some(pixels), None),
-            ThemeMode::Light => (None, Some(pixels)),
-        };
-
         let mut inner = Self {
             device: rs.device.clone(),
             queue: rs.queue.clone(),
@@ -268,7 +259,6 @@ impl Inner {
             scene,
             login: ManagedSlab::default(),
             sidebar_panel: ManagedSlab::default(),
-            inspector_panel: ManagedSlab::default(),
             folder_active_pill: ManagedSlab::default(),
             search_pill: ManagedSlab::default(),
             tab_capsule: ManagedSlab::default(),
@@ -286,8 +276,6 @@ impl Inner {
             size,
             scale,
             theme,
-            dark_wallpaper,
-            light_wallpaper,
             dirty: true,
             content_changed: true,
         };
@@ -331,10 +319,6 @@ impl Inner {
             self.texture_id,
         );
 
-        let (dark_wallpaper, light_wallpaper) = match self.theme {
-            ThemeMode::Dark => (Some(pixels), None),
-            ThemeMode::Light => (None, Some(pixels)),
-        };
         self.content = content;
         self.content_view = content_view;
         self.target = target;
@@ -343,8 +327,6 @@ impl Inner {
         self.display_view = display_view;
         self.size = size;
         self.scale = scale;
-        self.dark_wallpaper = dark_wallpaper;
-        self.light_wallpaper = light_wallpaper;
         self.dirty = true;
         self.content_changed = true;
     }
@@ -352,13 +334,8 @@ impl Inner {
     fn set_theme(&mut self, rs: &RenderState, theme: ThemeMode) {
         self.theme = theme;
         self.scene.appearance.dark = theme == ThemeMode::Dark;
-        let size = self.size;
-        let cached = match theme {
-            ThemeMode::Dark => &mut self.dark_wallpaper,
-            ThemeMode::Light => &mut self.light_wallpaper,
-        };
-        let pixels = cached.get_or_insert_with(|| wallpaper(theme, size));
-        write_texture(&rs.queue, &self.content, size, pixels);
+        let pixels = wallpaper(theme, self.size);
+        write_texture(&rs.queue, &self.content, self.size, &pixels);
         self.dirty = true;
         self.content_changed = true;
     }
@@ -399,7 +376,6 @@ impl Inner {
     fn clear_workspace_slabs(&mut self) -> bool {
         let mut changed = false;
         changed |= clear_slab(&mut self.scene, &mut self.sidebar_panel);
-        changed |= clear_slab(&mut self.scene, &mut self.inspector_panel);
         changed |= clear_slab(&mut self.scene, &mut self.folder_active_pill);
         changed |= clear_slab(&mut self.scene, &mut self.search_pill);
         changed |= clear_slab(&mut self.scene, &mut self.tab_capsule);
@@ -431,12 +407,12 @@ impl Inner {
         let mut changed = clear_slab(&mut self.scene, &mut self.login);
         let dark = theme == ThemeMode::Dark;
         let accent = if dark {
-            Color::hex(0x233132).with_alpha(0.36)
+            Color::hex(0x0088CC).with_alpha(0.24)
         } else {
             Color::hex(0x2481CC).with_alpha(0.10)
         };
         let folder_tint = if dark {
-            Color::hex(0x233132).with_alpha(0.28)
+            Color::hex(0x0088CC).with_alpha(0.20)
         } else {
             Color::hex(0x2481CC).with_alpha(0.08)
         };
@@ -445,15 +421,6 @@ impl Inner {
             &mut self.scene,
             &mut self.sidebar_panel,
             layout.sidebar_panel,
-            SlabShape::Rounded(WORKSPACE_PANEL_RADIUS),
-            SlabStyle::RegularPanel,
-            0,
-            false,
-        );
-        changed |= sync_slab(
-            &mut self.scene,
-            &mut self.inspector_panel,
-            layout.inspector_panel,
             SlabShape::Rounded(WORKSPACE_PANEL_RADIUS),
             SlabStyle::RegularPanel,
             0,

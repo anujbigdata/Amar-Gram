@@ -47,7 +47,8 @@ use crate::upload::{QueueController, Target, progress_ticker};
 const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_CAPTION_CHARS: usize = 1024;
 const MAX_QUEUE_ITEMS: usize = 5000;
-const MAX_CHAT_FILES: usize = 500;
+const MAX_CHAT_FILES: usize = 10_000;
+const MAX_CACHED_REMOTE_MEDIA: usize = 512;
 const MAX_DIALOGS: usize = 5000;
 const MAX_SCANNED_DIALOGS: usize = 20_000;
 const MAX_WALK_ENTRIES: usize = 50_000;
@@ -61,6 +62,10 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    pub fn revision(&self) -> u64 {
+        self.notifier.revision()
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
         self.state.read().clone()
     }
@@ -845,7 +850,6 @@ impl Engine {
         self.notify();
         self.spawn_dialog_refresh();
         self.spawn_contacts_refresh();
-        self.spawn_calls_refresh();
         self.spawn_reconcile_saved_files();
         if resume_uploads {
             self.wake.notify_one();
@@ -2059,7 +2063,7 @@ impl Engine {
         };
 
         let key = (chat_id, topic_id, filter, query.clone());
-        let (offsets, exhausted) = {
+        let (mut offsets, mut exhausted) = {
             let mut cursor = self.chat_files_cursor.lock();
             if reset || cursor.key.as_ref() != Some(&key) {
                 *cursor = ChatFilesCursor {
@@ -2072,7 +2076,7 @@ impl Engine {
         };
         let active_req = self.chat_files_request_id.fetch_add(1, Ordering::Relaxed) + 1;
 
-        {
+        let pinned_keys: HashSet<(i64, i32)> = {
             let mut state = self.state.write();
             if reset {
                 state.chat_files.clear();
@@ -2084,6 +2088,17 @@ impl Engine {
             state.chat_files_query = query.clone();
             state.chat_files_loading = true;
             state.chat_files_error = None;
+            state
+                .downloads
+                .iter()
+                .filter(|d| !d.status.is_finished())
+                .map(|d| (d.chat_id, d.message_id))
+                .collect()
+        };
+        if reset {
+            self.remote_media
+                .lock()
+                .retain(|k, _| k.0 == chat_id || pinned_keys.contains(k));
         }
         self.notify();
 
@@ -2095,82 +2110,95 @@ impl Engine {
         let persist = self.persist.clone();
 
         tokio::spawn(async move {
-            let result = fetch_chat_files(
-                &client,
-                peer,
-                chat_id,
-                &chat_title,
-                topic_id,
-                filter,
-                &query,
-                offsets,
-                exhausted,
-            )
-            .await;
-
-            if latest_req.load(Ordering::Relaxed) != active_req {
-                return;
-            }
-
-            let mut should_reconcile = false;
-            match result {
-                Ok((items, media_pairs, next_offsets, next_exhausted, has_more)) => {
-                    {
-                        let mut cache = remote_media.lock();
-                        if reset && cache.len() > MAX_CHAT_FILES * 2 {
-                            cache.clear();
-                        }
-                        for (msg_id, media) in media_pairs {
-                            cache.insert((chat_id, msg_id), media);
-                        }
-                    }
-                    {
-                        let mut cursor = cursor_ref.lock();
-                        if cursor.key.as_ref() == Some(&key) {
-                            cursor.offsets = next_offsets;
-                            cursor.exhausted = next_exhausted;
-                        }
-                    }
-                    let mut guard = state.write();
-                    if guard.chat_files_chat != Some(chat_id)
-                        || guard.chat_files_topic != topic_id
-                        || guard.chat_files_filter != filter
-                        || guard.chat_files_query != query
-                    {
-                        return;
-                    }
-                    let existing: HashSet<i32> =
-                        guard.chat_files.iter().map(|f| f.message_id).collect();
-                    for item in items {
-                        if guard.chat_files.len() >= MAX_CHAT_FILES {
-                            break;
-                        }
-                        if !existing.contains(&item.message_id) {
-                            guard.chat_files.push(item);
-                        }
-                    }
-                    guard
-                        .chat_files
-                        .sort_by_key(|file| std::cmp::Reverse(file.message_id));
-                    guard.chat_files_loading = false;
-                    guard.chat_files_has_more = has_more && guard.chat_files.len() < MAX_CHAT_FILES;
-                    guard.chat_files_error = None;
-                    should_reconcile = true;
+            let mut reconciled_once = false;
+            loop {
+                if latest_req.load(Ordering::Relaxed) != active_req {
+                    return;
                 }
-                Err(err) => {
-                    let mut guard = state.write();
-                    if guard.chat_files_chat == Some(chat_id)
-                        && guard.chat_files_query == query
-                        && guard.chat_files_filter == filter
-                    {
-                        guard.chat_files_loading = false;
-                        guard.chat_files_error = Some(err);
+                let result = fetch_chat_files(
+                    &client,
+                    peer,
+                    chat_id,
+                    &chat_title,
+                    topic_id,
+                    filter,
+                    &query,
+                    offsets,
+                    exhausted,
+                )
+                .await;
+
+                if latest_req.load(Ordering::Relaxed) != active_req {
+                    return;
+                }
+
+                let mut continue_loading = false;
+                let mut should_reconcile = false;
+                match result {
+                    Ok((items, media_pairs, next_offsets, next_exhausted, has_more)) => {
+                        {
+                            let mut cache = remote_media.lock();
+                            for (msg_id, media) in media_pairs {
+                                if cache.len() < MAX_CACHED_REMOTE_MEDIA {
+                                    cache.insert((chat_id, msg_id), media);
+                                }
+                            }
+                        }
+                        {
+                            let mut cursor = cursor_ref.lock();
+                            if cursor.key.as_ref() == Some(&key) {
+                                cursor.offsets = next_offsets;
+                                cursor.exhausted = next_exhausted;
+                            }
+                        }
+                        let mut guard = state.write();
+                        if guard.chat_files_chat != Some(chat_id)
+                            || guard.chat_files_topic != topic_id
+                            || guard.chat_files_filter != filter
+                            || guard.chat_files_query != query
+                        {
+                            return;
+                        }
+                        let existing: HashSet<i32> =
+                            guard.chat_files.iter().map(|f| f.message_id).collect();
+                        for item in items {
+                            if guard.chat_files.len() >= MAX_CHAT_FILES {
+                                break;
+                            }
+                            if !existing.contains(&item.message_id) {
+                                guard.chat_files.push(item);
+                            }
+                        }
+                        sort_chat_files_chronological(&mut guard.chat_files);
+                        let more = has_more && guard.chat_files.len() < MAX_CHAT_FILES;
+                        guard.chat_files_has_more = more;
+                        guard.chat_files_loading = more;
+                        guard.chat_files_error = None;
+                        continue_loading = more;
+                        should_reconcile = !reconciled_once || !more;
+                        reconciled_once = true;
+                        offsets = next_offsets;
+                        exhausted = next_exhausted;
+                    }
+                    Err(err) => {
+                        let mut guard = state.write();
+                        if guard.chat_files_chat == Some(chat_id)
+                            && guard.chat_files_query == query
+                            && guard.chat_files_filter == filter
+                        {
+                            guard.chat_files_loading = false;
+                            guard.chat_files_error = Some(err);
+                        }
                     }
                 }
-            }
-            notifier.notify();
-            if should_reconcile {
-                reconcile_saved_files_async(&state, &notifier, &persist).await;
+                notifier.notify();
+                if should_reconcile {
+                    reconcile_saved_files_async(&state, &notifier, &persist).await;
+                }
+                if !continue_loading {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(45)).await;
             }
         });
     }
@@ -4268,7 +4296,7 @@ async fn fetch_chat_files(
         }
     }
 
-    items.sort_by_key(|item| std::cmp::Reverse(item.message_id));
+    sort_chat_files_chronological(&mut items);
     let any_more = (0..tl_filters.len()).any(|idx| !next_exhausted[idx]);
     Ok((items, media_pairs, next_offsets, next_exhausted, any_more))
 }
@@ -4840,6 +4868,10 @@ fn map_profile_rpc_code(name: &str, value: Option<u32>, fallback: &str) -> Strin
         },
         _ => format!("{fallback}: {name}"),
     }
+}
+
+fn sort_chat_files_chronological(files: &mut [RemoteFileSummary]) {
+    files.sort_by_key(|file| file.message_id);
 }
 
 #[cfg(test)]
@@ -5545,5 +5577,24 @@ mod tests {
         assert!(!outcome.saved_files.contains_key(&(1001, 100)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_files_sort_chronologically_oldest_first() {
+        let make = |id: i32| RemoteFileSummary {
+            chat_id: 1,
+            chat_title: String::new(),
+            message_id: id,
+            file_name: format!("{id}.mp4"),
+            size: 1024,
+            mime: "video/mp4".into(),
+            kind: MediaKind::Video,
+            date_unix: id * 10,
+            caption: String::new(),
+        };
+        let mut files = vec![make(142), make(101), make(139)];
+        sort_chat_files_chronological(&mut files);
+        let ids: Vec<i32> = files.into_iter().map(|f| f.message_id).collect();
+        assert_eq!(ids, vec![101, 139, 142]);
     }
 }

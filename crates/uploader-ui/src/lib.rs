@@ -40,14 +40,32 @@ pub fn show_startup_error_dialog(message: &str) {
 /// The engine handle must already be connected to a live Tokio runtime; the caller
 /// keeps that runtime alive for the duration of this call.
 pub fn run(handle: EngineHandle) -> eframe::Result {
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+    wgpu_setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+    wgpu_setup.device_descriptor = Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
+        label: Some("amar-gram dx12"),
+        required_limits: eframe::wgpu::Limits {
+            max_texture_dimension_2d: 8192,
+            ..Default::default()
+        },
+        memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([1000.0, 680.0])
-            .with_transparent(true)
+            .with_transparent(false)
             .with_title("Amar Gram")
             .with_icon(Arc::new(app_icon())),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            ..Default::default()
+        },
         centered: true,
         ..Default::default()
     };

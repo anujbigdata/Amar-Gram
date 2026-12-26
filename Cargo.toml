@@ -33,13 +33,16 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 grammers-client = { version = "0.12", features = ["html", "markdown"] }
 
-eframe = "0.37"
-egui = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "wgpu_no_default_features"] }
+egui = { version = "0.37", default-features = false, features = ["bytemuck"] }
+egui-wgpu = { version = "0.37", default-features = false, features = ["winit", "capture"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
 egui-pop-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
 liquid-rust = { git = "https://github.com/al1h3n/liquid-rust.git", rev = "e5558cea5c52d5c73ab4a3e01056868ab4a0d1f4" }
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true

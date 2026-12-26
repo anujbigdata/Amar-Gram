@@ -63,12 +63,12 @@ pub struct Palette {
 
 pub const DARK: Palette = Palette {
     dark: true,
-    // OLED pure black canvas (#000000), #181818 elevated cards/panels, #212124 inner groups/inputs, #233132 hover.
+    // Pure black OLED canvas (#000000), #181818 panels, #191919 file cards, #1F1F1F hover, #0088CC / #24A1DE Telegram brand blue.
     bg: rgba(0x00, 0x00, 0x00, 240),
     panel: rgba(0x18, 0x18, 0x18, 238),
-    card: rgba(0x18, 0x18, 0x18, 236),
-    card_hover: Color32::from_rgb(0x23, 0x31, 0x32),
-    card_active: Color32::from_rgb(0x29, 0x39, 0x3A),
+    card: Color32::from_rgb(0x19, 0x19, 0x19),
+    card_hover: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+    card_active: Color32::from_rgb(0x26, 0x26, 0x29),
     input: Color32::from_rgb(0x21, 0x21, 0x24),
     stroke: rgba(0xFF, 0xFF, 0xFF, 18),
     stroke_strong: rgba(0xFF, 0xFF, 0xFF, 32),
@@ -76,16 +76,16 @@ pub const DARK: Palette = Palette {
     text: Color32::from_rgb(0xF5, 0xF7, 0xFA),
     muted: Color32::from_rgb(0x94, 0x99, 0xA3),
     faint: Color32::from_rgb(0x68, 0x6E, 0x78),
-    // Minimalist Dark Telegram Cyan-Teal accent (zero GitHub green).
-    accent: Color32::from_rgb(0x36, 0xB5, 0xC2),
-    accent_hover: Color32::from_rgb(0x45, 0xC6, 0xD4),
-    accent_pressed: Color32::from_rgb(0x2A, 0x98, 0xA4),
-    accent_soft: Color32::from_rgb(0x23, 0x31, 0x32),
+    // Official Telegram Logo Blue (#0088CC) with lighter hover (#24A1DE).
+    accent: Color32::from_rgb(0x00, 0x88, 0xCC),
+    accent_hover: Color32::from_rgb(0x24, 0xA1, 0xDE),
+    accent_pressed: Color32::from_rgb(0x00, 0x73, 0xAD),
+    accent_soft: Color32::from_rgb(0x13, 0x29, 0x38),
     on_accent: Color32::WHITE,
-    success: Color32::from_rgb(0x36, 0xB5, 0xC2),
+    success: Color32::from_rgb(0x24, 0xA1, 0xDE),
     warning: Color32::from_rgb(0xE0, 0xA8, 0x2E),
     danger: Color32::from_rgb(0xF0, 0x5A, 0x54),
-    info: Color32::from_rgb(0x4A, 0xA8, 0xDE),
+    info: Color32::from_rgb(0x24, 0xA1, 0xDE),
     shadow: Color32::from_black_alpha(175),
 };
 
@@ -132,11 +132,10 @@ pub fn install_fonts(ctx: &egui::Context) {
     let windows_fonts = std::path::Path::new("C:\\Windows\\Fonts");
     let mut families = Vec::new();
 
+    // Load only the core UI & monospace faces actually used, saving ~1 MB+ of font RAM.
     for (key, file) in [
         ("segoe", "segoeui.ttf"),
         ("segoe-semibold", "seguisb.ttf"),
-        ("segoe-bold", "segoeuib.ttf"),
-        ("cascadia", "CascadiaMono.ttf"),
         ("consolas", "consola.ttf"),
     ] {
         let path = windows_fonts.join(file);
@@ -148,10 +147,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
 
+    let has_egui_icons = fonts.font_data.contains_key("egui-icons");
     if fonts.font_data.contains_key("segoe") {
         let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
         proportional.insert(0, "segoe".to_owned());
-        if !proportional.iter().any(|name| name == "egui-icons") {
+        if has_egui_icons && !proportional.iter().any(|name| name == "egui-icons") {
             proportional.push("egui-icons".to_owned());
         }
 
@@ -161,18 +161,17 @@ pub fn install_fonts(ctx: &egui::Context) {
         if families.iter().any(|name| name == "segoe-semibold") {
             entries.push("segoe-semibold".to_owned());
         }
-        if families.iter().any(|name| name == "segoe-bold") {
-            entries.push("segoe-bold".to_owned());
-        }
         entries.push("segoe".to_owned());
-        entries.push("egui-icons".to_owned());
+        if has_egui_icons {
+            entries.push("egui-icons".to_owned());
+        }
     }
 
     let mono = fonts.families.entry(FontFamily::Monospace).or_default();
-    if families.iter().any(|name| name == "cascadia") {
-        mono.insert(0, "cascadia".to_owned());
-    } else if families.iter().any(|name| name == "consolas") {
+    if families.iter().any(|name| name == "consolas") {
         mono.insert(0, "consolas".to_owned());
+    } else if fonts.font_data.contains_key("segoe") {
+        mono.push("segoe".to_owned());
     }
 
     egui_phosphor::add_font_bytes_to_fonts(
@@ -391,4 +390,17 @@ pub fn paint_top_specular(painter: &egui::Painter, rect: Rect, inset: f32, color
         ],
         Stroke::new(1.0, color),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_palette_uses_telegram_brand_and_file_card_colors() {
+        assert_eq!(DARK.card, Color32::from_rgb(0x19, 0x19, 0x19));
+        assert_eq!(DARK.card_hover, Color32::from_rgb(0x1F, 0x1F, 0x1F));
+        assert_eq!(DARK.accent, Color32::from_rgb(0x00, 0x88, 0xCC));
+        assert_eq!(DARK.accent_hover, Color32::from_rgb(0x24, 0xA1, 0xDE));
+    }
 }
