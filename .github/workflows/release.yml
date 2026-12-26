@@ -35,6 +35,9 @@ concurrency:
 jobs:
   release:
     name: build and publish release
+    # Defense in depth: packages are only ever built/published from main.
+    # Tag pushes are additionally verified below to point at a commit on main.
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     runs-on: windows-latest
     timeout-minutes: 45
 
