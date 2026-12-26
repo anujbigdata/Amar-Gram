@@ -17,6 +17,7 @@ mod types;
 mod upload;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -39,6 +40,7 @@ pub use uploader_media::MediaKind;
 #[derive(Default)]
 pub struct Notifier {
     callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    revision: AtomicU64,
 }
 
 impl Notifier {
@@ -47,10 +49,15 @@ impl Notifier {
     }
 
     pub fn notify(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
         let callback = self.callback.lock().clone();
         if let Some(callback) = callback {
             callback();
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 }
 

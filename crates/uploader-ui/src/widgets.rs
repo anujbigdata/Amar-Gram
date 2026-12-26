@@ -858,7 +858,7 @@ pub fn segmented<T: Copy + PartialEq>(
     )
     .shrink(3.0);
     let pill_fill = if p.dark {
-        Color32::from_rgb(0x23, 0x31, 0x32)
+        Color32::from_rgb(0x13, 0x29, 0x38)
     } else {
         Color32::WHITE
     };
@@ -1076,11 +1076,6 @@ pub fn paint_avatar_texture(
     );
 }
 
-pub fn avatar(ui: &mut Ui, p: &Palette, title: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    paint_avatar(ui.painter(), p, rect.center(), size, title);
-}
-
 pub fn paint_avatar(
     painter: &egui::Painter,
     p: &Palette,
@@ -1090,9 +1085,9 @@ pub fn paint_avatar(
 ) {
     let palette = if p.dark {
         [
-            Color32::from_rgb(0x4A, 0xA8, 0xDE),
+            Color32::from_rgb(0x24, 0xA1, 0xDE),
             Color32::from_rgb(0x6D, 0x72, 0xE6),
-            Color32::from_rgb(0x36, 0xB5, 0xC2),
+            Color32::from_rgb(0x00, 0x88, 0xCC),
             Color32::from_rgb(0xE0, 0x8A, 0x35),
             Color32::from_rgb(0xD6, 0x5B, 0x96),
             Color32::from_rgb(0x52, 0x8E, 0xD8),

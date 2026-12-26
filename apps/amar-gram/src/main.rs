@@ -7,6 +7,8 @@ fn main() -> eframe::Result {
     install_tracing();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .thread_name("amar-gram")
         .build()
@@ -48,8 +50,13 @@ fn main() -> eframe::Result {
 fn install_tracing() {
     use tracing_subscriber::EnvFilter;
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,amar_gram=debug,uploader_engine=debug"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        if cfg!(debug_assertions) {
+            EnvFilter::new("info,amar_gram=debug,uploader_engine=debug")
+        } else {
+            EnvFilter::new("warn,amar_gram=info,uploader_engine=warn")
+        }
+    });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)
